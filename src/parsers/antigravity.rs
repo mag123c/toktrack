@@ -3,10 +3,11 @@
 //! Antigravity (Google's agentic IDE, built on Codeium/Windsurf tech) persists
 //! agent token usage locally in **per-conversation SQLite databases**, as
 //! **protobuf blobs** — not JSON. One DB per trajectory:
-//! - IDE: `~/.gemini/antigravity/conversations/<trajectory_id>.db` (current
-//!   builds) or `~/.gemini/antigravity-ide/conversations/<trajectory_id>.db`
-//!   (earlier builds)
-//! - CLI: `~/.gemini/antigravity-cli/conversations/<trajectory_id>.db`
+//! - IDE / CLI / ACP: `~/.gemini/antigravity*/conversations/<trajectory_id>.db`
+//!   (covers `antigravity`, `antigravity-ide`, `antigravity-cli`, `antigravity-acp`,
+//!   and future app-data directory names). Additional `.gemini`-style roots
+//!   (e.g. ACP hosts launching `agy --gemini-dir <dir>`) can be appended via the
+//!   `ANTIGRAVITY_GEMINI_DIRS` OS path-list environment variable.
 //!
 //! Token usage lives in the `gen_metadata` table (one row per model
 //! generation). Each `data` blob is a wrapper message:
@@ -48,6 +49,7 @@ use crate::types::{Result, UsageEntry};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -167,18 +169,23 @@ mod proto {
     }
 }
 
-/// Parser for Antigravity IDE/CLI usage data.
+const CONVERSATION_PATTERN: &str = "antigravity*/conversations/*.db";
+const EXTRA_DIRS_ENV: &str = "ANTIGRAVITY_GEMINI_DIRS";
+
+/// Parser for Antigravity IDE/CLI/ACP usage data.
 pub struct AntigravityParser {
-    /// `~/.gemini` root (honors `GEMINI_CLI_HOME`). Conversation DBs live under
-    /// `antigravity/conversations/`, `antigravity-ide/conversations/` and
-    /// `antigravity-cli/conversations/`.
+    /// Primary `~/.gemini` root (honors `GEMINI_CLI_HOME`). Conversation DBs
+    /// live under `antigravity*/conversations/`.
     data_dir: PathBuf,
+    /// Additional `.gemini`-style roots (from `ANTIGRAVITY_GEMINI_DIRS`),
+    /// scanned alongside `data_dir` with [`CONVERSATION_PATTERN`].
+    extra_dirs: Vec<PathBuf>,
     source: &'static str,
 }
 
 impl AntigravityParser {
     /// Create a parser with the default data directory (`~/.gemini`, or
-    /// `$GEMINI_CLI_HOME/.gemini`).
+    /// `$GEMINI_CLI_HOME/.gemini`) plus any roots in `ANTIGRAVITY_GEMINI_DIRS`.
     pub fn new() -> Self {
         let base = super::discovery::first_env_dir(&["GEMINI_CLI_HOME"])
             .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
@@ -186,15 +193,23 @@ impl AntigravityParser {
                 eprintln!("[toktrack] Warning: Could not determine home directory");
                 PathBuf::from(".")
             });
-        Self::with_data_dir(base.join(".gemini"))
+        let extra_dirs = super::discovery::env_dir_list(EXTRA_DIRS_ENV);
+        Self::with_data_dirs(base.join(".gemini"), extra_dirs)
     }
 
-    /// Create a parser rooted at a custom `.gemini`-style directory (the dir that
-    /// directly contains `antigravity/`, `antigravity-ide/` and/or
-    /// `antigravity-cli/`).
+    /// Create a parser rooted at a single custom `.gemini`-style directory (the
+    /// dir that directly contains `antigravity*/conversations/`).
+    #[allow(dead_code)] // Part of library API; used in tests
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
+        Self::with_data_dirs(data_dir, Vec::new())
+    }
+
+    /// Create a parser rooted at `data_dir` plus additive `.gemini`-style
+    /// `extra_dirs`, each scanned with `antigravity*/conversations/*.db`.
+    pub fn with_data_dirs(data_dir: PathBuf, extra_dirs: Vec<PathBuf>) -> Self {
         Self {
             data_dir,
+            extra_dirs,
             source: "antigravity",
         }
     }
@@ -503,19 +518,28 @@ impl CLIParser for AntigravityParser {
         &self.data_dir
     }
 
-    /// Representative pattern. Actual collection globs the current and earlier
-    /// IDE layouts plus the CLI `conversations/` directories via `collect_files`.
+    /// Glob pattern applied beneath `data_dir` and each entry in `extra_dirs`.
     fn file_pattern(&self) -> &str {
-        "antigravity/conversations/*.db"
+        CONVERSATION_PATTERN
     }
 
     fn collect_files(&self) -> Vec<PathBuf> {
-        let patterns = [
-            "antigravity/conversations/*.db",
-            "antigravity-ide/conversations/*.db",
-            "antigravity-cli/conversations/*.db",
-        ];
-        super::glob_patterns_under(&self.data_dir, &patterns)
+        let mut seen_roots: HashSet<&Path> = HashSet::new();
+        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut out = Vec::new();
+        for root in std::iter::once(self.data_dir.as_path())
+            .chain(self.extra_dirs.iter().map(PathBuf::as_path))
+        {
+            if !seen_roots.insert(root) {
+                continue;
+            }
+            for path in super::glob_patterns_under(root, &[CONVERSATION_PATTERN]) {
+                if seen_files.insert(path.clone()) {
+                    out.push(path);
+                }
+            }
+        }
+        out
     }
 
     fn parse_file(&self, path: &Path) -> Result<Vec<UsageEntry>> {
@@ -1393,5 +1417,233 @@ mod tests {
             .filter_map(|e| e.message_id.clone())
             .collect();
         assert_eq!(ids, vec!["live.db".to_string()]);
+    }
+
+    #[test]
+    fn test_collect_files_finds_acp_and_other_antigravity_variants_only() {
+        let tmp = TempDir::new().unwrap();
+        for dir in [
+            "antigravity-acp",
+            "antigravity-future",
+            "tmp",
+            "other-antigravity",
+        ] {
+            seed_db(
+                tmp.path(),
+                dir,
+                "session.db",
+                "file:///work/x",
+                &format!("traj-{dir}"),
+                &[usage_row(1, 10, 5, 0, 0, 0, dir)],
+            );
+        }
+        let parser = AntigravityParser::with_data_dir(tmp.path().to_path_buf());
+        let mut files = parser.collect_files();
+        files.sort();
+        let mut expected = vec![
+            conv_db(tmp.path(), "antigravity-acp", "session.db"),
+            conv_db(tmp.path(), "antigravity-future", "session.db"),
+        ];
+        expected.sort();
+        assert_eq!(files, expected);
+    }
+
+    #[test]
+    fn test_with_data_dirs_scans_primary_and_extra_roots() {
+        let primary = TempDir::new().unwrap();
+        let extra_one = TempDir::new().unwrap();
+        let extra_two = TempDir::new().unwrap();
+        let missing = extra_two.path().join("does-not-exist");
+
+        seed_db(
+            primary.path(),
+            "antigravity-cli",
+            "main.db",
+            "file:///work/main",
+            "traj-main",
+            &[usage_row(1, 10, 5, 0, 0, 0, "main")],
+        );
+        seed_db(
+            extra_one.path(),
+            "antigravity-acp",
+            "acp1.db",
+            "file:///work/acp1",
+            "traj-acp1",
+            &[usage_row(1, 20, 6, 0, 0, 0, "acp1")],
+        );
+        seed_db(
+            extra_two.path(),
+            "antigravity",
+            "acp2.db",
+            "file:///work/acp2",
+            "traj-acp2",
+            &[usage_row(1, 30, 7, 0, 0, 0, "acp2")],
+        );
+
+        let parser = AntigravityParser::with_data_dirs(
+            primary.path().to_path_buf(),
+            vec![
+                extra_one.path().to_path_buf(),
+                extra_two.path().to_path_buf(),
+                missing,
+            ],
+        );
+        assert_eq!(parser.data_dir(), primary.path());
+        assert_eq!(parser.collect_files().len(), 3);
+
+        let mut ids: Vec<_> = parser
+            .parse_all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.message_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["acp1", "acp2", "main"]);
+    }
+
+    #[test]
+    fn test_with_data_dirs_works_when_primary_dir_missing() {
+        let tmp = TempDir::new().unwrap();
+        let missing_primary = tmp.path().join("missing-gemini");
+        let extra = TempDir::new().unwrap();
+        seed_db(
+            extra.path(),
+            "antigravity-acp",
+            "only.db",
+            "file:///work/acp",
+            "traj-only",
+            &[usage_row(1, 15, 5, 0, 0, 0, "only")],
+        );
+
+        let parser =
+            AntigravityParser::with_data_dirs(missing_primary, vec![extra.path().to_path_buf()]);
+        assert_eq!(parser.collect_files().len(), 1);
+        assert_eq!(parser.parse_all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_with_data_dirs_dedups_repeated_roots() {
+        let primary = TempDir::new().unwrap();
+        let extra = TempDir::new().unwrap();
+        seed_db(
+            primary.path(),
+            "antigravity",
+            "p.db",
+            "file:///work/p",
+            "traj-p",
+            &[usage_row(1, 10, 5, 0, 0, 0, "p")],
+        );
+        seed_db(
+            extra.path(),
+            "antigravity-acp",
+            "e.db",
+            "file:///work/e",
+            "traj-e",
+            &[usage_row(1, 10, 5, 0, 0, 0, "e")],
+        );
+
+        let parser = AntigravityParser::with_data_dirs(
+            primary.path().to_path_buf(),
+            vec![
+                primary.path().to_path_buf(),
+                extra.path().to_path_buf(),
+                extra.path().to_path_buf(),
+            ],
+        );
+        assert_eq!(parser.collect_files().len(), 2);
+    }
+
+    #[test]
+    fn test_recent_files_counts_wal_mtime_for_acp_and_extra_root() {
+        use std::time::{Duration, SystemTime};
+        let primary = TempDir::new().unwrap();
+        let extra = TempDir::new().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        let set_mtime = |p: &Path, t: SystemTime| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+
+        for (root, live, idle) in [
+            (primary.path(), "live-acp.db", "idle-acp.db"),
+            (extra.path(), "live-extra.db", "idle-extra.db"),
+        ] {
+            for name in [live, idle] {
+                seed_db(
+                    root,
+                    "antigravity-acp",
+                    name,
+                    "file:///work/x",
+                    &format!("traj-{name}"),
+                    &[usage_row(1, 10, 5, 0, 0, 0, name)],
+                );
+                set_mtime(&conv_db(root, "antigravity-acp", name), old);
+            }
+            std::fs::write(
+                conv_db(root, "antigravity-acp", &format!("{live}-wal")),
+                b"",
+            )
+            .unwrap();
+            let idle_wal = conv_db(root, "antigravity-acp", &format!("{idle}-wal"));
+            std::fs::write(&idle_wal, b"").unwrap();
+            set_mtime(&idle_wal, old);
+        }
+
+        let parser = AntigravityParser::with_data_dirs(
+            primary.path().to_path_buf(),
+            vec![extra.path().to_path_buf()],
+        );
+        let since = SystemTime::now() - Duration::from_secs(86_400);
+        let mut ids: Vec<_> = parser
+            .parse_recent_files(since)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| e.message_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["live-acp.db", "live-extra.db"]);
+    }
+
+    #[test]
+    fn test_new_reads_antigravity_gemini_dirs_env() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let extra = TempDir::new().unwrap();
+        let expected = conv_db(extra.path(), "antigravity-acp", "from-env.db");
+        seed_db(
+            extra.path(),
+            "antigravity-acp",
+            "from-env.db",
+            "file:///work/env",
+            "traj-env",
+            &[usage_row(1, 10, 5, 0, 0, 0, "from-env")],
+        );
+
+        let _guard = EnvGuard {
+            key: "ANTIGRAVITY_GEMINI_DIRS",
+            prev: std::env::var_os("ANTIGRAVITY_GEMINI_DIRS"),
+        };
+        std::env::set_var("ANTIGRAVITY_GEMINI_DIRS", extra.path());
+
+        let files = AntigravityParser::new().collect_files();
+        assert!(
+            files.contains(&expected),
+            "expected {expected:?} in {files:?}"
+        );
     }
 }
