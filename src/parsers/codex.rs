@@ -33,13 +33,14 @@ fn rollout_name(path: &Path) -> Option<OsString> {
 
 /// `Read` adapter decoding every zstd frame in sequence. `StreamingDecoder`
 /// stops after one frame; the format allows several, and stopping early would
-/// silently drop usage.
-struct ZstdFrames {
-    decoder: Option<StreamingDecoder<Box<dyn Read + Send>, FrameDecoder>>,
+/// silently drop usage. Peeking via `BufRead::fill_buf` keeps the reader type
+/// flat instead of chaining a new wrapper box per frame.
+struct ZstdFrames<R: BufRead> {
+    decoder: Option<StreamingDecoder<R, FrameDecoder>>,
 }
 
-impl ZstdFrames {
-    fn new(source: Box<dyn Read + Send>) -> io::Result<Self> {
+impl<R: BufRead> ZstdFrames<R> {
+    fn new(source: R) -> io::Result<Self> {
         let decoder = StreamingDecoder::new(source).map_err(zstd_error)?;
         Ok(Self {
             decoder: Some(decoder),
@@ -47,7 +48,7 @@ impl ZstdFrames {
     }
 }
 
-impl Read for ZstdFrames {
+impl<R: BufRead> Read for ZstdFrames<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let Some(decoder) = self.decoder.as_mut() else {
@@ -61,12 +62,10 @@ impl Read for ZstdFrames {
             let Some(mut source) = self.decoder.take().map(|d| d.into_inner()) else {
                 return Ok(0);
             };
-            let mut probe = [0u8; 1];
-            if source.read(&mut probe)? == 0 {
+            if source.fill_buf()?.is_empty() {
                 return Ok(0);
             }
-            let rest: Box<dyn Read + Send> = Box::new(io::Cursor::new(probe).chain(source));
-            self.decoder = Some(StreamingDecoder::new(rest).map_err(zstd_error)?);
+            self.decoder = Some(StreamingDecoder::new(source).map_err(zstd_error)?);
         }
     }
 }
@@ -79,11 +78,11 @@ fn zstd_error(e: impl std::fmt::Display) -> io::Error {
 
 /// Open a rollout, transparently decompressing `.jsonl.zst`.
 fn open_rollout(path: &Path) -> io::Result<Box<dyn BufRead>> {
-    let file = File::open(path)?;
+    let reader = BufReader::new(File::open(path)?);
     if is_zst(path) {
-        Ok(Box::new(BufReader::new(ZstdFrames::new(Box::new(file))?)))
+        Ok(Box::new(BufReader::new(ZstdFrames::new(reader)?)))
     } else {
-        Ok(Box::new(BufReader::new(file)))
+        Ok(Box::new(reader))
     }
 }
 
