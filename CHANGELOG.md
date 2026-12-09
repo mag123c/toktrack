@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.20.0](https://github.com/mag123c/toktrack/compare/v2.19.0...v2.20.0) (2026-12-09)
+
+
+### Features
+
+* **parser:** discover Antigravity variants and ANTIGRAVITY_GEMINI_DIRS ([#301](https://github.com/mag123c/toktrack/issues/301)) ([927e1a2](https://github.com/mag123c/toktrack/commit/927e1a26e29e769305d689c174c7f7c386f8f813))
+
+
+### Bug Fixes
+
+* **cache:** recompute the warm path from the previous run's date ([#273](https://github.com/mag123c/toktrack/issues/273)) ([45a34ed](https://github.com/mag123c/toktrack/commit/45a34edbb1d59622e20dd92e80e5fb7cbe88506e))
+* **parser:** dedup Codex fork replays across rollout files ([#269](https://github.com/mag123c/toktrack/issues/269)) ([28b4020](https://github.com/mag123c/toktrack/commit/28b4020b2f7aca9ff8bc8db92e2427263329757d))
+* **parser:** read Codex rollouts compressed to .jsonl.zst ([#271](https://github.com/mag123c/toktrack/issues/271)) ([b21afbc](https://github.com/mag123c/toktrack/commit/b21afbcbb9613e7b64603f59f74a26709320ef91))
+
 ## [2.19.0](https://github.com/mag123c/toktrack/compare/v2.18.0...v2.19.0) (2026-11-29)
 
 
