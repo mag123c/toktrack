@@ -75,8 +75,9 @@ fn normalize_model_keys(models: HashMap<String, ModelUsage>) -> HashMap<String, 
 /// worktree cwds (`<repo>/.claude/worktrees/<name>`) into their repo's project.
 /// v22 attributes Claude Code entries to the session's launch directory, with
 /// subagents inheriting their parent session's. v23 re-dates Antigravity
-/// (agy 1.5.12+) generations from their steps instead of the DB mtime.
-const CACHE_VERSION: u32 = 23;
+/// (agy 1.5.12+) generations from their steps instead of the DB mtime. v24
+/// backfills Codex rollouts compressed to `.jsonl.zst`.
+const CACHE_VERSION: u32 = 24;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DailySummaryCache {
