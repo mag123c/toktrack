@@ -98,15 +98,6 @@ pub trait CLIParser: Send + Sync {
         false
     }
 
-    /// Days of recently modified files the warm path parses, today included
-    /// (at least 2: yesterday and today). Only `[yesterday, today]` is
-    /// recomputed; older entries in the window are a dedup reference set, so a
-    /// source that replays recent history into a new file (Codex forks) can
-    /// collapse the replay onto the original.
-    fn warm_path_reference_days(&self) -> i64 {
-        2
-    }
-
     /// Parse all files in parallel using rayon, with deduplication
     fn parse_all(&self) -> Result<Vec<UsageEntry>> {
         let files = self.collect_files();

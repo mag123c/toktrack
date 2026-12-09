@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::CLIParser;
 
@@ -30,6 +31,23 @@ fn rollout_name(path: &Path) -> Option<OsString> {
         path.to_path_buf()
     };
     path.file_name().map(|name| name.to_os_string())
+}
+
+/// Whether a rollout path corresponds to `session_id`. Codex names rollout
+/// files `rollout-<timestamp>-<session_id>.jsonl[.zst]`.
+fn rollout_matches_session(path: &Path, session_id: &str) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    let Some(name) = rollout_name(path) else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    let stem = name.strip_suffix(".jsonl").unwrap_or(&name);
+    stem == session_id
+        || stem
+            .strip_suffix(session_id)
+            .is_some_and(|prefix| prefix.ends_with('-'))
 }
 
 /// `Read` adapter decoding every zstd frame in sequence. `StreamingDecoder`
@@ -154,13 +172,6 @@ pub const SESSIONS_DIR: &str = "sessions";
 
 /// Sibling directory Codex moves finished sessions into.
 pub const ARCHIVED_SESSIONS_DIR: &str = "archived_sessions";
-
-/// Days of recently modified rollouts the warm path parses as the dedup
-/// reference set. A fork replays its parent's token_count events with new
-/// timestamps; the parent must be in the parsed set for the replay to collapse.
-/// Forks almost always come from a recently active parent, and Codex
-/// compresses rollouts idle for about a week, so a longer window gains little.
-const FORK_DEDUP_REFERENCE_DAYS: i64 = 7;
 
 /// Parser for Codex CLI usage data
 pub struct CodexParser {
@@ -312,10 +323,6 @@ impl Default for CodexParser {
 }
 
 impl CLIParser for CodexParser {
-    fn warm_path_reference_days(&self) -> i64 {
-        FORK_DEDUP_REFERENCE_DAYS
-    }
-
     fn name(&self) -> &str {
         "codex"
     }
@@ -364,8 +371,68 @@ impl CLIParser for CodexParser {
     }
 
     fn parse_file(&self, path: &Path) -> Result<Vec<UsageEntry>> {
-    fn parse_file(&self, path: &Path) -> Result<Vec<UsageEntry>> {
-        Ok(self.parse_rollout(path)?.0)
+        Ok(self.parse_rollout(path)?.entries)
+    }
+
+    /// Parse recently modified rollouts and pull in only the older ancestor
+    /// rollouts referenced via `forked_from_id` so fork replays collapse onto
+    /// their originals without widening the warm-path window for unrelated
+    /// sessions.
+    fn parse_recent_files(&self, since: SystemTime) -> Result<Vec<UsageEntry>> {
+        let (recent, older): (Vec<PathBuf>, Vec<PathBuf>) =
+            self.collect_files().into_iter().partition(|f| {
+                f.metadata()
+                    .and_then(|m| m.modified())
+                    .map(|mtime| mtime >= since)
+                    .unwrap_or(true)
+            });
+
+        let mut entries = Vec::new();
+        let mut parent_of: HashMap<String, String> = HashMap::new();
+        let mut parsed_sessions: HashSet<String> = HashSet::new();
+        merge_parsed(
+            self.parse_rollouts(&recent),
+            &mut entries,
+            &mut parent_of,
+            &mut parsed_sessions,
+        );
+
+        let mut searched_parents: HashSet<String> = HashSet::new();
+        let mut loaded_older: HashSet<usize> = HashSet::new();
+        loop {
+            let missing: Vec<String> = parent_of
+                .values()
+                .filter(|parent| {
+                    !parsed_sessions.contains(*parent) && !searched_parents.contains(*parent)
+                })
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                break;
+            }
+            searched_parents.extend(missing.iter().cloned());
+
+            let mut to_load = Vec::new();
+            for (idx, path) in older.iter().enumerate() {
+                if !loaded_older.contains(&idx)
+                    && missing.iter().any(|id| rollout_matches_session(path, id))
+                {
+                    loaded_older.insert(idx);
+                    to_load.push(path.clone());
+                }
+            }
+            if to_load.is_empty() {
+                break;
+            }
+            merge_parsed(
+                self.parse_rollouts(&to_load),
+                &mut entries,
+                &mut parent_of,
+                &mut parsed_sessions,
+            );
+        }
+
+        Ok(finalize_fork_dedup(entries, &parent_of))
     }
 
     /// Collapse fork replays across files. A fork replays its parent's
@@ -374,42 +441,64 @@ impl CLIParser for CodexParser {
     /// fork tree: a replay then collides with the original however deep the
     /// chain is, and the earliest copy wins.
     fn parse_and_dedup(&self, files: &[PathBuf]) -> Result<Vec<UsageEntry>> {
-        let parsed: Vec<(Vec<UsageEntry>, ForkEdges)> = files
-            .par_iter()
-            .filter_map(|f| match self.parse_rollout(f) {
-                Ok(parsed) => Some(parsed),
-                Err(e) => {
-                    eprintln!("[toktrack] Warning: Failed to parse {:?}: {}", f, e);
-                    None
-                }
-            })
-            .collect();
-
-        let mut parent_of: HashMap<String, String> = HashMap::new();
         let mut entries = Vec::new();
-        for (file_entries, edges) in parsed {
-            parent_of.extend(edges);
-            entries.extend(file_entries);
-        }
-        for entry in &mut entries {
-            if let Some(id) = entry.message_id.take() {
-                entry.message_id = Some(fork_root(&parent_of, id));
-            }
-        }
-        // First-wins must not depend on file order: the original (earliest)
-        // copy wins over its replay, keeping usage on the day it happened.
-        entries.sort_by(|a, b| {
-            a.timestamp
-                .cmp(&b.timestamp)
-                .then_with(|| a.message_id.cmp(&b.message_id))
-                .then_with(|| a.request_id.cmp(&b.request_id))
-        });
-        Ok(super::dedup_entries(entries))
+        let mut parent_of: HashMap<String, String> = HashMap::new();
+        let mut parsed_sessions: HashSet<String> = HashSet::new();
+        merge_parsed(
+            self.parse_rollouts(files),
+            &mut entries,
+            &mut parent_of,
+            &mut parsed_sessions,
+        );
+        Ok(finalize_fork_dedup(entries, &parent_of))
     }
 }
 
 /// Fork links of one rollout: `(session id, forked_from_id)`.
 type ForkEdges = Vec<(String, String)>;
+
+struct ParsedRollout {
+    entries: Vec<UsageEntry>,
+    edges: ForkEdges,
+    /// First `session_meta.id` in the file (the rollout's own session, not a
+    /// replayed parent's `session_meta`).
+    primary_session: Option<String>,
+}
+
+fn merge_parsed(
+    parsed: Vec<ParsedRollout>,
+    entries: &mut Vec<UsageEntry>,
+    parent_of: &mut HashMap<String, String>,
+    parsed_sessions: &mut HashSet<String>,
+) {
+    for rollout in parsed {
+        if let Some(id) = rollout.primary_session {
+            parsed_sessions.insert(id);
+        }
+        parent_of.extend(rollout.edges);
+        entries.extend(rollout.entries);
+    }
+}
+
+fn finalize_fork_dedup(
+    mut entries: Vec<UsageEntry>,
+    parent_of: &HashMap<String, String>,
+) -> Vec<UsageEntry> {
+    for entry in &mut entries {
+        if let Some(id) = entry.message_id.take() {
+            entry.message_id = Some(fork_root(parent_of, id));
+        }
+    }
+    // First-wins must not depend on file order: the original (earliest)
+    // copy wins over its replay, keeping usage on the day it happened.
+    entries.sort_by(|a, b| {
+        a.timestamp
+            .cmp(&b.timestamp)
+            .then_with(|| a.message_id.cmp(&b.message_id))
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
+    super::dedup_entries(entries)
+}
 
 /// Follow `forked_from_id` links to the root session (bounded against cycles).
 fn fork_root(parent_of: &HashMap<String, String>, mut id: String) -> String {
@@ -423,13 +512,27 @@ fn fork_root(parent_of: &HashMap<String, String>, mut id: String) -> String {
 }
 
 impl CodexParser {
-    /// Parse one rollout: its entries (keyed by the session that wrote them)
-    /// and its fork links (`session id -> forked_from_id`).
-    fn parse_rollout(&self, path: &Path) -> Result<(Vec<UsageEntry>, ForkEdges)> {
+    fn parse_rollouts(&self, files: &[PathBuf]) -> Vec<ParsedRollout> {
+        files
+            .par_iter()
+            .filter_map(|f| match self.parse_rollout(f) {
+                Ok(parsed) => Some(parsed),
+                Err(e) => {
+                    eprintln!("[toktrack] Warning: Failed to parse {:?}: {}", f, e);
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Parse one rollout: its entries (keyed by the session that wrote them),
+    /// its fork links (`session id -> forked_from_id`), and its own session id.
+    fn parse_rollout(&self, path: &Path) -> Result<ParsedRollout> {
         let reader = open_rollout(path).map_err(ToktrackError::Io)?;
         let mut entries: Vec<UsageEntry> = Vec::new();
         let mut current_model: Option<String> = None;
         let mut fast_speed = false;
+        let mut primary_session: Option<String> = None;
         let mut session_id: Option<String> = None;
         let mut fork_edges: ForkEdges = Vec::new();
         let mut current_provider: Option<String> = None;
@@ -482,6 +585,9 @@ impl CodexParser {
                         fork_edges.push((id.clone(), parent));
                     }
                     if let Some(id) = id {
+                        if primary_session.is_none() {
+                            primary_session = Some(id.clone());
+                        }
                         session_id = Some(id);
                     }
                     // Replace unconditionally: if a later session_meta lacks
@@ -596,7 +702,11 @@ impl CodexParser {
             }
         }
 
-        Ok((entries, fork_edges))
+        Ok(ParsedRollout {
+            entries,
+            edges: fork_edges,
+            primary_session,
+        })
     }
 }
 
@@ -861,8 +971,133 @@ mod tests {
     }
 
     #[test]
-    fn test_codex_warm_path_reference_window_is_a_week() {
-        assert_eq!(CodexParser::new().warm_path_reference_days(), 7);
+    fn test_identical_deltas_with_advancing_totals_both_survive() {
+        // Two distinct turns with identical last_token_usage must stay separate
+        // because cumulative total_token_usage advances between them.
+        let turn = (100, 20, 15);
+        let second_total = (200, 40, 30);
+        let rollout = [
+            meta_line("2026-07-01T10:00:00.000Z", "P", None),
+            context_line("2026-07-01T10:00:00.001Z"),
+            usage_line("2026-07-01T10:00:01.000Z", turn, turn),
+            usage_line("2026-07-01T10:01:00.000Z", second_total, turn),
+        ]
+        .join("\n");
+        let entries = parse_dir(&[("p.jsonl", rollout)]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(tokens(&entries), 230);
+    }
+
+    #[test]
+    fn test_rollout_matches_session() {
+        assert!(rollout_matches_session(
+            Path::new("rollout-2026-11-03T12-34-10-01a19f78.jsonl"),
+            "01a19f78"
+        ));
+        assert!(rollout_matches_session(
+            Path::new("rollout-2026-11-03T12-34-10-01a19f78.jsonl.zst"),
+            "01a19f78"
+        ));
+        assert!(rollout_matches_session(
+            Path::new("01a19f78.jsonl"),
+            "01a19f78"
+        ));
+        assert!(!rollout_matches_session(
+            Path::new("rollout-x01a19f78.jsonl"),
+            "01a19f78"
+        ));
+        assert!(!rollout_matches_session(Path::new("01a19f78.jsonl"), ""));
+    }
+
+    #[test]
+    fn test_parse_recent_files_loads_older_parent_chain_by_forked_from_id_only() {
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        let now = SystemTime::now();
+        let set_age = |path: &Path, days: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(days * 86_400))
+                .unwrap();
+        };
+
+        let f_own = ((400, 60, 55), (150, 10, 25));
+        let g_own = ((600, 100, 80), (200, 40, 25));
+
+        let parent_path = sessions.join("rollout-2026-07-01T10-00-00-parent-1.jsonl.zst");
+        std::fs::write(
+            &parent_path,
+            zst(parent_rollout()
+                .replace(r#""P""#, r#""parent-1""#)
+                .as_bytes()),
+        )
+        .unwrap();
+        set_age(&parent_path, 10);
+
+        let mid_path = sessions.join("rollout-2026-07-05T10-00-00-fork-1.jsonl");
+        std::fs::write(
+            &mid_path,
+            fork_rollout(
+                "fork-1",
+                "parent-1",
+                "2026-07-05",
+                &[(T1, T1), (T2, L2)],
+                f_own,
+            ),
+        )
+        .unwrap();
+        set_age(&mid_path, 5);
+
+        let leaf_path = sessions.join("rollout-2026-07-10T10-00-00-fork-2.jsonl");
+        std::fs::write(
+            &leaf_path,
+            fork_rollout(
+                "fork-2",
+                "fork-1",
+                "2026-07-10",
+                &[(T1, T1), (T2, L2), f_own],
+                g_own,
+            ),
+        )
+        .unwrap();
+
+        let unrelated_path = sessions.join("rollout-2026-07-02T10-00-00-other-9.jsonl");
+        std::fs::write(
+            &unrelated_path,
+            [
+                meta_line("2026-07-02T10:00:00.000Z", "other-9", None),
+                context_line("2026-07-02T10:00:00.001Z"),
+                usage_line("2026-07-02T10:00:01.000Z", (999, 0, 1), (999, 0, 1)),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        set_age(&unrelated_path, 9);
+
+        let since = now - Duration::from_secs(2 * 86_400);
+        let entries = CodexParser::with_data_dir(sessions)
+            .parse_recent_files(since)
+            .unwrap();
+
+        // Only parent-1 (compressed, 10d old) and fork-1 (5d old) are pulled in
+        // alongside fork-2; unrelated other-9 (9d old) is never parsed.
+        let days: Vec<String> = entries
+            .iter()
+            .map(|e| e.timestamp.date_naive().to_string())
+            .collect();
+        assert_eq!(
+            days,
+            ["2026-07-01", "2026-07-01", "2026-07-05", "2026-07-10"]
+        );
+        assert!(entries
+            .iter()
+            .all(|e| e.message_id.as_deref() == Some("parent-1")));
+        assert_eq!(tokens(&entries), 110 + 170 + 175 + 225);
     }
 
     #[test]

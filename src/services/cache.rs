@@ -76,8 +76,9 @@ fn normalize_model_keys(models: HashMap<String, ModelUsage>) -> HashMap<String, 
 /// v22 attributes Claude Code entries to the session's launch directory, with
 /// subagents inheriting their parent session's. v23 re-dates Antigravity
 /// (agy 1.5.12+) generations from their steps instead of the DB mtime. v24
-/// backfills Codex rollouts compressed to `.jsonl.zst`.
-const CACHE_VERSION: u32 = 24;
+/// backfills Codex rollouts compressed to `.jsonl.zst`. v25 deduplicates Codex
+/// fork replays across rollout files.
+const CACHE_VERSION: u32 = 25;
 
 /// Margin subtracted from `updated_at` before taking its local date.
 /// `updated_at` is stamped when the cache is saved, after parsing, so a run that
