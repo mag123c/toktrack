@@ -79,6 +79,20 @@ fn normalize_model_keys(models: HashMap<String, ModelUsage>) -> HashMap<String, 
 /// backfills Codex rollouts compressed to `.jsonl.zst`.
 const CACHE_VERSION: u32 = 24;
 
+/// Margin subtracted from `updated_at` before taking its local date.
+/// `updated_at` is stamped when the cache is saved, after parsing, so a run that
+/// parsed just before midnight and saved just after still counts as the earlier
+/// day.
+const LAST_RUN_MARGIN_SECS: i64 = 3600;
+
+fn last_run_date_from(updated_at: i64) -> Option<NaiveDate> {
+    if updated_at <= LAST_RUN_MARGIN_SECS {
+        return None;
+    }
+    chrono::DateTime::from_timestamp(updated_at - LAST_RUN_MARGIN_SECS, 0)
+        .map(|dt| dt.with_timezone(&Local).date_naive())
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DailySummaryCache {
     pub cli: String,
@@ -134,14 +148,28 @@ impl DailySummaryCacheService {
 
     /// Load cached summaries, compute missing dates, merge and deduplicate.
     /// Today is always recomputed. Returns (summaries, optional_warning).
+    #[allow(dead_code)] // Part of library API; used in tests
     pub fn load_or_compute(
         &self,
         cli: &str,
         entries: &[UsageEntry],
     ) -> Result<(Vec<DailySummary>, Option<CacheWarning>)> {
+        self.load_or_compute_with_staleness(cli, entries, false)
+    }
+
+    /// Like [`Self::load_or_compute`], but when `preserve_updated_at` is true
+    /// (e.g. reading an out-of-date snapshot after a failed remote sync), keeps
+    /// the previous `updated_at` watermark (or `0` if none existed) so files
+    /// delivered later with older mtimes are not skipped by the warm path.
+    pub fn load_or_compute_with_staleness(
+        &self,
+        cli: &str,
+        entries: &[UsageEntry],
+        preserve_updated_at: bool,
+    ) -> Result<(Vec<DailySummary>, Option<CacheWarning>)> {
         let today = Local::now().date_naive();
 
-        let (cached, warning) = self.load_past_summaries(cli, today);
+        let (cached, warning, prev_updated_at) = self.load_past_summaries(cli, today);
 
         let entry_dates: HashSet<NaiveDate> = entries.iter().map(|e| e.local_date()).collect();
 
@@ -169,7 +197,12 @@ impl DailySummaryCacheService {
         result.extend(new_summaries);
         result.sort_by_key(|s| s.date);
 
-        self.save_cache(cli, &result)?;
+        let updated_at = if preserve_updated_at {
+            prev_updated_at.unwrap_or(0)
+        } else {
+            chrono::Utc::now().timestamp()
+        };
+        self.save_cache(cli, &result, updated_at)?;
 
         Ok((result, warning))
     }
@@ -187,12 +220,13 @@ impl DailySummaryCacheService {
         Ok(())
     }
 
-    /// Return the latest (max) date in the cached summaries, or None.
-    pub fn latest_cached_date(&self, cli: &str) -> Option<NaiveDate> {
+    /// Local date of the run that last saved this source's cache, or None when
+    /// the cache is unreadable or carries no `updated_at`.
+    pub fn last_run_date(&self, cli: &str) -> Option<NaiveDate> {
         let path = self.cache_path(cli);
         let content = fs::read_to_string(&path).ok()?;
         let cache: DailySummaryCache = serde_json::from_str(&content).ok()?;
-        cache.summaries.iter().map(|s| s.date).max()
+        last_run_date_from(cache.updated_at)
     }
 
     /// Return the set of dates present in the cached summaries.
@@ -215,10 +249,10 @@ impl DailySummaryCacheService {
         &self,
         cli: &str,
         today: NaiveDate,
-    ) -> (Vec<DailySummary>, Option<CacheWarning>) {
+    ) -> (Vec<DailySummary>, Option<CacheWarning>, Option<i64>) {
         let path = self.cache_path(cli);
         if !path.exists() {
-            return (Vec::new(), None);
+            return (Vec::new(), None, None);
         }
 
         // Lock on separate .lock file for cross-process synchronization.
@@ -245,6 +279,7 @@ impl DailySummaryCacheService {
                         "Failed to read cache: {}",
                         e
                     ))),
+                    None,
                 );
             }
         };
@@ -261,6 +296,7 @@ impl DailySummaryCacheService {
                         "Corrupted cache file: {}",
                         e
                     ))),
+                    None,
                 );
             }
         };
@@ -278,6 +314,7 @@ impl DailySummaryCacheService {
             let _ = lf.unlock();
         }
 
+        let prev_updated_at = Some(cache.updated_at);
         let summaries: Vec<DailySummary> = cache
             .summaries
             .into_iter()
@@ -288,17 +325,17 @@ impl DailySummaryCacheService {
             })
             .collect();
 
-        (summaries, warning)
+        (summaries, warning, prev_updated_at)
     }
 
     /// Save using atomic write (temp file + rename) with exclusive lock.
-    fn save_cache(&self, cli: &str, summaries: &[DailySummary]) -> Result<()> {
+    fn save_cache(&self, cli: &str, summaries: &[DailySummary], updated_at: i64) -> Result<()> {
         fs::create_dir_all(&self.cache_dir)?;
 
         let cache = DailySummaryCache {
             cli: cli.to_string(),
             version: CACHE_VERSION,
-            updated_at: chrono::Utc::now().timestamp(),
+            updated_at,
             summaries: summaries.to_vec(),
         };
 
@@ -914,71 +951,25 @@ mod tests {
     }
 
     #[test]
-    fn test_latest_cached_date_no_cache() {
-        let (service, _temp) = create_test_service();
-        assert_eq!(service.latest_cached_date("claude-code"), None);
+    fn test_last_run_date_from_subtracts_margin() {
+        let d = |day| NaiveDate::from_ymd_opt(2024, 1, day).unwrap();
+        let at = |h, m| {
+            Local
+                .from_local_datetime(&d(15).and_hms_opt(h, m, 0).unwrap())
+                .earliest()
+                .unwrap()
+                .timestamp()
+        };
+        assert_eq!(last_run_date_from(at(12, 0)), Some(d(15)));
+        // Saved just after midnight: the parse belonged to the previous day.
+        assert_eq!(last_run_date_from(at(0, 30)), Some(d(14)));
+        assert_eq!(last_run_date_from(0), None);
     }
 
     #[test]
-    fn test_latest_cached_date_returns_max() {
+    fn test_last_run_date_no_cache() {
         let (service, _temp) = create_test_service();
-        let cache = DailySummaryCache {
-            cli: "claude-code".to_string(),
-            version: CACHE_VERSION,
-            updated_at: chrono::Utc::now().timestamp(),
-            summaries: vec![
-                DailySummary {
-                    date: NaiveDate::from_ymd_opt(2026, 2, 25).unwrap(),
-                    total_input_tokens: 100,
-                    total_output_tokens: 50,
-                    total_cache_read_tokens: 0,
-                    total_cache_creation_tokens: 0,
-                    total_reasoning_tokens: 0,
-                    total_cache_creation_5m_tokens: 0,
-                    total_cache_creation_1h_tokens: 0,
-                    total_web_search_requests: 0,
-                    total_cost_usd: 0.01,
-                    models: HashMap::new(),
-                    projects: HashMap::new(),
-                },
-                DailySummary {
-                    date: NaiveDate::from_ymd_opt(2026, 2, 27).unwrap(),
-                    total_input_tokens: 200,
-                    total_output_tokens: 100,
-                    total_cache_read_tokens: 0,
-                    total_cache_creation_tokens: 0,
-                    total_reasoning_tokens: 0,
-                    total_cache_creation_5m_tokens: 0,
-                    total_cache_creation_1h_tokens: 0,
-                    total_web_search_requests: 0,
-                    total_cost_usd: 0.02,
-                    models: HashMap::new(),
-                    projects: HashMap::new(),
-                },
-                DailySummary {
-                    date: NaiveDate::from_ymd_opt(2026, 2, 26).unwrap(),
-                    total_input_tokens: 150,
-                    total_output_tokens: 75,
-                    total_cache_read_tokens: 0,
-                    total_cache_creation_tokens: 0,
-                    total_reasoning_tokens: 0,
-                    total_cache_creation_5m_tokens: 0,
-                    total_cache_creation_1h_tokens: 0,
-                    total_web_search_requests: 0,
-                    total_cost_usd: 0.015,
-                    models: HashMap::new(),
-                    projects: HashMap::new(),
-                },
-            ],
-        };
-        let cache_path = service.cache_path("claude-code");
-        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
-        fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
-
-        assert_eq!(
-            service.latest_cached_date("claude-code"),
-            Some(NaiveDate::from_ymd_opt(2026, 2, 27).unwrap())
-        );
+        assert_eq!(service.last_run_date("claude-code"), None);
     }
 
     #[test]
@@ -1033,19 +1024,27 @@ mod tests {
     }
 
     #[test]
-    fn test_latest_cached_date_empty_summaries() {
+    fn test_last_run_date_reads_updated_at() {
         let (service, _temp) = create_test_service();
+        let noon = NaiveDate::from_ymd_opt(2026, 2, 27)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
         let cache = DailySummaryCache {
             cli: "claude-code".to_string(),
             version: CACHE_VERSION,
-            updated_at: chrono::Utc::now().timestamp(),
+            updated_at: Local
+                .from_local_datetime(&noon)
+                .earliest()
+                .unwrap()
+                .timestamp(),
             summaries: vec![],
         };
         let cache_path = service.cache_path("claude-code");
         fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
         fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
 
-        assert_eq!(service.latest_cached_date("claude-code"), None);
+        assert_eq!(service.last_run_date("claude-code"), Some(noon.date()));
     }
 
     #[test]

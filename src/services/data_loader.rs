@@ -12,19 +12,6 @@ use crate::parsers::{ParserRegistry, SourceInstance};
 use crate::services::{Aggregator, DailySummaryCacheService, PricingService};
 use crate::types::{CacheWarning, DailySummary, Result, SourceUsage, ToktrackError, UsageEntry};
 
-/// Check if there's a date gap between the latest cached date and yesterday.
-///
-/// A gap exists when `latest_cached < yesterday - 1 day`, meaning there are
-/// dates between the cache's coverage and the warm path's window that would
-/// never be parsed. When a gap is detected, the parser should fall back to
-/// a full re-parse to fill missing dates.
-fn has_date_gap(latest_cached: Option<chrono::NaiveDate>, yesterday: chrono::NaiveDate) -> bool {
-    match latest_cached {
-        Some(latest) => latest < yesterday - chrono::Duration::days(1),
-        None => false, // No cache → no gap to detect; cold path handles this
-    }
-}
-
 /// Warm-path guard: whether a recent-parse result must fall back to a full
 /// re-parse instead of the `>= recompute_start` filter.
 ///
@@ -43,19 +30,18 @@ fn needs_full_reparse(
     retroactive && entries.iter().any(|e| e.local_date() < recompute_start)
 }
 
-/// First date the warm path recomputes: yesterday, or the day before when that
-/// is the latest cached date.
+/// First date the warm path recomputes: the previous run's date, or yesterday
+/// if that is earlier.
 ///
-/// The latest cached date was usually still "today" when it was written, so it
-/// can be a partial-day snapshot. After a run on day D, the next run on D+1
-/// recomputes D as yesterday and a run on D+3 or later takes the full re-parse
-/// (`has_date_gap`), but a run on D+2 would leave D frozen. Starting the warm
-/// path at D recomputes it completely and leaves every older cached day alone.
-fn warm_path_recompute_start(latest_cached: Option<NaiveDate>, yesterday: NaiveDate) -> NaiveDate {
-    match latest_cached {
-        Some(latest) if latest == yesterday - chrono::Duration::days(1) => latest,
-        _ => yesterday,
-    }
+/// Every day before the previous run's date was already over when that run
+/// saved the cache; the run's own date may be a partial-day snapshot. Any entry
+/// dated on or after the start sits in a file modified on or after it, so
+/// recomputing from there brings every later day up to date after a gap of any
+/// length, without a full re-parse and without touching an older cached day.
+/// (Gating on the latest cached date instead would mistake days without usage
+/// for a gap.)
+fn warm_path_recompute_start(last_run: NaiveDate, yesterday: NaiveDate) -> NaiveDate {
+    last_run.min(yesterday)
 }
 
 /// Compute the warm-path cutoff: 00:00:00 local time on `start`.
@@ -177,17 +163,10 @@ impl DataLoaderService {
                 && cache_service.is_version_current(&source.id);
 
             let entries = if has_source_cache {
-                let latest = cache_service.latest_cached_date(&source.id);
-                if has_date_gap(latest, yesterday) {
-                    match parser.parse_all() {
-                        Ok(e) => e,
-                        Err(e) => {
-                            eprintln!("[toktrack] Warning: {} failed: {}", source.label, e);
-                            continue;
-                        }
-                    }
-                } else {
-                    let recompute_start = warm_path_recompute_start(latest, yesterday);
+                // Without a previous-run date the warm path cannot know which
+                // days are final: re-parse fully.
+                if let Some(last_run) = cache_service.last_run_date(&source.id) {
+                    let recompute_start = warm_path_recompute_start(last_run, yesterday);
                     match parser.parse_recent_files(warm_path_since(recompute_start)) {
                         Ok(e) => {
                             if needs_full_reparse(
@@ -216,6 +195,14 @@ impl DataLoaderService {
                             continue;
                         }
                     }
+                } else {
+                    match parser.parse_all() {
+                        Ok(e) => e,
+                        Err(e) => {
+                            eprintln!("[toktrack] Warning: {} failed: {}", source.label, e);
+                            continue;
+                        }
+                    }
                 }
             } else {
                 match parser.parse_all() {
@@ -235,7 +222,13 @@ impl DataLoaderService {
             let entries = Self::assign_source_id(entries, &source.id);
             let entries = self.apply_pricing(entries);
 
-            match cache_service.load_or_compute(&source.id, &entries) {
+            let preserve_updated_at =
+                source.stale || (!parser.data_dir().exists() && entries.is_empty());
+            match cache_service.load_or_compute_with_staleness(
+                &source.id,
+                &entries,
+                preserve_updated_at,
+            ) {
                 Ok((summaries, warning)) => {
                     if warning.is_some() && cache_warning.is_none() {
                         cache_warning = warning;
@@ -310,7 +303,9 @@ impl DataLoaderService {
             let entries = self.apply_pricing_with_ref(entries, pricing_ref);
 
             if let Some(cs) = &self.cache_service {
-                match cs.load_or_compute(&source.id, &entries) {
+                let preserve_updated_at =
+                    source.stale || (!parser.data_dir().exists() && entries.is_empty());
+                match cs.load_or_compute_with_staleness(&source.id, &entries, preserve_updated_at) {
                     Ok((summaries, warning)) => {
                         if warning.is_some() && cache_warning.is_none() {
                             cache_warning = warning;
@@ -675,7 +670,7 @@ mod tests {
         // Seed a STALE (version 0) codex cache: an ancient cache-only day (no raw
         // backing → preserved history) plus a recent day so the fixture matches a
         // real cache. The stale version alone routes this source to a full
-        // reparse, so the gap check never runs here.
+        // reparse.
         let yesterday = today - chrono::Duration::days(1);
         let stale = format!(
             r#"{{"cli":"codex","version":0,"updated_at":0,"summaries":[
@@ -774,7 +769,7 @@ mod tests {
         // Seed a STALE (version 16) codex cache: an ancient cache-only day (no raw
         // backing → preserved history) plus a recent day so the fixture matches a
         // real cache. The stale version alone routes this source to a full
-        // reparse, so the gap check never runs here.
+        // reparse.
         let yesterday = today - chrono::Duration::days(1);
         let stale = format!(
             r#"{{"cli":"codex","version":16,"updated_at":0,"summaries":[
@@ -1053,23 +1048,16 @@ mod tests {
     }
 
     #[test]
-    fn test_warm_path_recompute_start_selects_partial_latest_day() {
-        let yesterday = Local::now().date_naive() - chrono::Duration::days(1);
-        let day = chrono::Duration::days(1);
-        // Latest cached day is the day before yesterday: start there.
+    fn test_warm_path_recompute_start_is_previous_run_capped_at_yesterday() {
+        let today = Local::now().date_naive();
+        let yesterday = today - chrono::Duration::days(1);
+        let four_days_ago = today - chrono::Duration::days(4);
+        assert_eq!(warm_path_recompute_start(today, yesterday), yesterday);
+        assert_eq!(warm_path_recompute_start(yesterday, yesterday), yesterday);
         assert_eq!(
-            warm_path_recompute_start(Some(yesterday - day), yesterday),
-            yesterday - day
+            warm_path_recompute_start(four_days_ago, yesterday),
+            four_days_ago
         );
-        // Otherwise yesterday, as before (older latest days take the full re-parse).
-        for latest in [
-            Some(yesterday + day),
-            Some(yesterday),
-            Some(yesterday - day * 2),
-            None,
-        ] {
-            assert_eq!(warm_path_recompute_start(latest, yesterday), yesterday);
-        }
     }
 
     /// RFC 3339 UTC timestamp for local noon (+`second`) on `day`, so the entry's
@@ -1116,10 +1104,15 @@ mod tests {
         lines.join("\n")
     }
 
-    /// Cache `cached` as `(day, input tokens)` summaries, write `rollout`, then
-    /// load once through the warm path and return the Codex daily summaries.
-    fn load_codex_over_cache(rollout: &str, cached: &[(NaiveDate, u64)]) -> Vec<DailySummary> {
-        load_codex_files_over_cache(&[("a.jsonl", rollout.to_string(), None)], cached)
+    /// Cache `cached` as `(day, input tokens)` summaries saved by a run at local
+    /// noon on `last_run`, write `rollout`, then load once through the warm
+    /// path and return the Codex daily summaries.
+    fn load_codex_over_cache(
+        rollout: &str,
+        cached: &[(NaiveDate, u64)],
+        last_run: NaiveDate,
+    ) -> Vec<DailySummary> {
+        load_codex_files_over_cache(&[("a.jsonl", rollout.to_string(), None)], cached, last_run)
     }
 
     /// Like `load_codex_over_cache`, but writes several rollouts, each with an
@@ -1127,6 +1120,7 @@ mod tests {
     fn load_codex_files_over_cache(
         rollouts: &[(&str, String, Option<NaiveDate>)],
         cached: &[(NaiveDate, u64)],
+        last_run: NaiveDate,
     ) -> Vec<DailySummary> {
         let temp_dir = tempfile::tempdir().unwrap();
         let sessions = temp_dir.path().join("sessions");
@@ -1164,9 +1158,18 @@ mod tests {
                 e
             })
             .collect();
-        DailySummaryCacheService::with_cache_dir(cache_dir.clone())
-            .load_or_compute("codex", &entries)
-            .unwrap();
+        let seed = DailySummaryCacheService::with_cache_dir(cache_dir.clone());
+        seed.load_or_compute("codex", &entries).unwrap();
+        let cache_path = seed.cache_path("codex");
+        let mut cache: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        cache["updated_at"] = Local
+            .from_local_datetime(&last_run.and_hms_opt(12, 0, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .timestamp()
+            .into();
+        std::fs::write(&cache_path, cache.to_string()).unwrap();
 
         let pricing_path = temp_dir.path().join("pricing.json");
         let fetched_at = std::time::SystemTime::now()
@@ -1205,7 +1208,7 @@ mod tests {
             (d, (100, 10, 50), (100, 10, 50)), // 150 tokens
             (d, (130, 10, 60), (30, 0, 10)),   // 40 tokens, after the snapshot
         ]);
-        let summaries = load_codex_over_cache(&rollout, &[(d, 150)]);
+        let summaries = load_codex_over_cache(&rollout, &[(d, 150)], d);
         assert_eq!(day_tokens(&summaries, d), 190);
     }
 
@@ -1221,7 +1224,7 @@ mod tests {
             (d, (250, 10, 50), (100, 10, 50)),
             (d, (280, 10, 60), (30, 0, 10)),
         ]);
-        let summaries = load_codex_over_cache(&rollout, &[(older, 150_000), (d, 150)]);
+        let summaries = load_codex_over_cache(&rollout, &[(older, 150_000), (d, 150)], d);
         assert_eq!(day_tokens(&summaries, d), 190);
         assert_eq!(day_tokens(&summaries, older), 150_000);
     }
@@ -1245,39 +1248,196 @@ mod tests {
                 ("older.jsonl", older_day, Some(older)),
             ],
             &[(older, 150_000), (d, 150)],
+            d,
         );
         assert_eq!(day_tokens(&summaries, d), 190);
         assert_eq!(day_tokens(&summaries, older), 150_000);
     }
 
     #[test]
-    fn test_has_date_gap_no_gap() {
+    fn test_long_gap_recomputes_from_previous_run_and_keeps_older_days() {
+        // The previous run was on D = today - 4 and cached D after its first
+        // turn; usage continued on D, D+1 and D+2 in files last modified on
+        // each of those days. An older day's rollout stays outside the cutoff
+        // and keeps its cached 150,000.
         let today = Local::now().date_naive();
-        let latest_cached = today - chrono::Duration::days(2);
-        let yesterday = today - chrono::Duration::days(1);
-        assert!(!has_date_gap(Some(latest_cached), yesterday));
+        let d = today - chrono::Duration::days(4);
+        let day = chrono::Duration::days(1);
+        let older = d - day * 3;
+        let older_rollout =
+            codex_rollout(&[(older, (150, 0, 0), (150, 0, 0))]).replace("sess-a", "sess-old");
+        let d_rollout = codex_rollout(&[
+            (d, (100, 10, 50), (100, 10, 50)),
+            (d, (130, 10, 60), (30, 0, 10)),
+        ])
+        .replace("sess-a", "sess-d");
+        let d1_rollout =
+            codex_rollout(&[(d + day, (20, 0, 10), (20, 0, 10))]).replace("sess-a", "sess-d1");
+        let d2_rollout = codex_rollout(&[(d + day * 2, (100, 0, 10), (100, 0, 10))])
+            .replace("sess-a", "sess-d2");
+        let summaries = load_codex_files_over_cache(
+            &[
+                ("older.jsonl", older_rollout, Some(older)),
+                ("d.jsonl", d_rollout, Some(d)),
+                ("d1.jsonl", d1_rollout, Some(d + day)),
+                ("d2.jsonl", d2_rollout, Some(d + day * 2)),
+            ],
+            &[(older, 150_000), (d, 150)],
+            d,
+        );
+        assert_eq!(day_tokens(&summaries, d), 190);
+        assert_eq!(day_tokens(&summaries, d + day), 30);
+        assert_eq!(day_tokens(&summaries, d + day * 2), 110);
+        assert_eq!(day_tokens(&summaries, older), 150_000);
+    }
+
+    fn write_rollout_at(path: &std::path::Path, body: &str, modified_day: NaiveDate) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        let noon = Local
+            .from_local_datetime(&modified_day.and_hms_opt(12, 0, 0).unwrap())
+            .earliest()
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(noon.into())
+            .unwrap();
+    }
+
+    fn seed_codex_cache(cache_dir: &std::path::Path, day: NaiveDate, input: u64) {
+        let mut e = make_entry(Some(0.0), Some("openai"));
+        e.timestamp = Local
+            .from_local_datetime(&day.and_hms_opt(12, 0, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .to_utc();
+        e.model = Some("gpt-5.5".to_string());
+        e.input_tokens = input;
+        e.output_tokens = 0;
+        let seed = DailySummaryCacheService::with_cache_dir(cache_dir.to_path_buf());
+        seed.load_or_compute("codex", &[e]).unwrap();
+        let cache_path = seed.cache_path("codex");
+        let mut cache: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        cache["updated_at"] = Local
+            .from_local_datetime(&day.and_hms_opt(12, 0, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .timestamp()
+            .into();
+        std::fs::write(&cache_path, cache.to_string()).unwrap();
+    }
+
+    fn make_codex_loader(
+        sessions: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        pricing_path: &std::path::Path,
+        stale: bool,
+    ) -> DataLoaderService {
+        let fetched_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            pricing_path,
+            format!(r#"{{"fetched_at":{},"models":{{}}}}"#, fetched_at),
+        )
+        .unwrap();
+        DataLoaderService {
+            registry: ParserRegistry::with_sources(vec![SourceInstance::new(
+                "codex",
+                "codex",
+                "codex",
+                Box::new(CodexParser::with_data_dir(sessions)),
+            )
+            .with_stale(stale)]),
+            cache_service: Some(DailySummaryCacheService::with_cache_dir(cache_dir)),
+            pricing: PricingService::from_cache_only_with_path(&pricing_path.to_path_buf()),
+        }
     }
 
     #[test]
-    fn test_has_date_gap_with_gap() {
+    fn test_stale_source_preserves_updated_at_so_delayed_file_is_picked_up() {
         let today = Local::now().date_naive();
-        let latest_cached = today - chrono::Duration::days(3);
         let yesterday = today - chrono::Duration::days(1);
-        assert!(has_date_gap(Some(latest_cached), yesterday));
+        let d_minus_5 = today - chrono::Duration::days(5);
+        let d_minus_3 = today - chrono::Duration::days(3);
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let cache_dir = temp.path().join("cache");
+        let pricing_path = temp.path().join("pricing.json");
+
+        let initial =
+            codex_rollout(&[(d_minus_5, (1_000, 0, 0), (1_000, 0, 0))]).replace("sess-a", "s1");
+        write_rollout_at(&sessions.join("s1.jsonl"), &initial, d_minus_5);
+        seed_codex_cache(&cache_dir, d_minus_5, 1_000);
+
+        // Simulate a failed remote sync: old snapshot, no new files.
+        make_codex_loader(sessions.clone(), cache_dir.clone(), &pricing_path, true)
+            .load()
+            .unwrap();
+        let cache_service = DailySummaryCacheService::with_cache_dir(cache_dir.clone());
+        assert_eq!(cache_service.last_run_date("codex"), Some(d_minus_5));
+
+        // Next sync succeeds and delivers a rollout from D-3 keeping its original mtime.
+        let delayed =
+            codex_rollout(&[(d_minus_3, (7_000, 0, 0), (7_000, 0, 0))]).replace("sess-a", "s2");
+        write_rollout_at(&sessions.join("s2.jsonl"), &delayed, d_minus_3);
+        let result = make_codex_loader(sessions, cache_dir, &pricing_path, false)
+            .load()
+            .unwrap();
+        let summaries = &result.source_summaries["codex"];
+        assert_eq!(day_tokens(summaries, d_minus_5), 1_000);
+        assert_eq!(day_tokens(summaries, d_minus_3), 7_000);
+        assert!(cache_service.last_run_date("codex").unwrap() >= yesterday);
     }
 
     #[test]
-    fn test_has_date_gap_none_latest() {
+    fn test_missing_data_dir_preserves_updated_at_so_restored_file_is_picked_up() {
         let today = Local::now().date_naive();
-        let yesterday = today - chrono::Duration::days(1);
-        assert!(!has_date_gap(None, yesterday));
+        let d_minus_5 = today - chrono::Duration::days(5);
+        let d_minus_3 = today - chrono::Duration::days(3);
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let cache_dir = temp.path().join("cache");
+        let pricing_path = temp.path().join("pricing.json");
+
+        seed_codex_cache(&cache_dir, d_minus_5, 1_000);
+
+        // Directory is absent on this run: watermark must stay at D-5.
+        make_codex_loader(sessions.clone(), cache_dir.clone(), &pricing_path, false)
+            .load()
+            .unwrap();
+        let cache_service = DailySummaryCacheService::with_cache_dir(cache_dir.clone());
+        assert_eq!(cache_service.last_run_date("codex"), Some(d_minus_5));
+
+        let restored =
+            codex_rollout(&[(d_minus_3, (7_000, 0, 0), (7_000, 0, 0))]).replace("sess-a", "s2");
+        write_rollout_at(&sessions.join("s2.jsonl"), &restored, d_minus_3);
+        let result = make_codex_loader(sessions, cache_dir, &pricing_path, false)
+            .load()
+            .unwrap();
+        let summaries = &result.source_summaries["codex"];
+        assert_eq!(day_tokens(summaries, d_minus_5), 1_000);
+        assert_eq!(day_tokens(summaries, d_minus_3), 7_000);
     }
 
     #[test]
-    fn test_has_date_gap_latest_is_yesterday() {
+    fn test_days_without_usage_do_not_force_full_reparse() {
+        // toktrack ran yesterday, but the latest day with usage is a week old
+        // and its logs are mostly gone. Nothing older than yesterday may change.
         let today = Local::now().date_naive();
+        let older = today - chrono::Duration::days(7);
+        let rollout = codex_rollout(&[
+            (older, (150, 0, 0), (150, 0, 0)),
+            (today, (250, 0, 10), (100, 0, 10)),
+        ]);
         let yesterday = today - chrono::Duration::days(1);
-        assert!(!has_date_gap(Some(yesterday), yesterday));
+        let summaries = load_codex_over_cache(&rollout, &[(older, 150_000)], yesterday);
+        assert_eq!(day_tokens(&summaries, older), 150_000);
+        assert_eq!(day_tokens(&summaries, today), 110);
     }
 
     #[test]
@@ -1314,8 +1474,7 @@ mod tests {
             cache_service: Some(DailySummaryCacheService::with_cache_dir(cache_dir.clone())),
             pricing: None,
         };
-        // Exercise the warm path directly: v18 alone must force a full scan,
-        // even though the latest cached day is yesterday (no date gap).
+        // Exercise the warm path directly: v18 alone must force a full scan.
         let result = service.load_warm_path().unwrap();
         let summaries = &result.source_summaries["opencode"];
         assert_eq!(summaries.len(), 3);
