@@ -7,6 +7,9 @@
 //!   finished ones under `$CODEX_HOME/archived_sessions`)
 //! - Claude: `CLAUDE_CONFIG_DIR` (root; projects under `$CLAUDE_CONFIG_DIR/projects`)
 //! - Gemini: `GEMINI_CLI_HOME` (home root; data under `$GEMINI_CLI_HOME/.gemini/tmp`)
+//! - Antigravity: `GEMINI_CLI_HOME` for the default root (`$GEMINI_CLI_HOME/.gemini`)
+//!   plus toktrack's additive `ANTIGRAVITY_GEMINI_DIRS` OS path list (`:` on Unix,
+//!   `;` on Windows), where each entry acts like `~/.gemini`
 //! - OpenCode: `OPENCODE_DATA_DIR` (full data dir) / `XDG_DATA_HOME` (base)
 //! - PI Agent: `PI_CODING_AGENT_SESSION_DIR` (== `--session-dir`) then `PI_AGENT_DIR`
 //! - Grok: `GROK_HOME` (root; sessions under `$GROK_HOME/sessions`)
@@ -28,6 +31,19 @@ pub fn first_env_dir(env_vars: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// All usable directories from an OS path-list environment variable
+/// (`:`-separated on Unix, `;`-separated on Windows). Empty and whitespace-only
+/// entries are ignored so blank separators do not turn into empty relative
+/// paths; non-empty entries keep internal spaces intact.
+pub fn env_dir_list(env_var: &str) -> Vec<PathBuf> {
+    let Some(val) = std::env::var_os(env_var) else {
+        return Vec::new();
+    };
+    std::env::split_paths(&val)
+        .filter(|p| !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -73,5 +89,45 @@ mod tests {
         let got = first_env_dir(&["TOKTRACK_DISCOVERY_LIST"]);
         std::env::remove_var("TOKTRACK_DISCOVERY_LIST");
         assert_eq!(got, Some(PathBuf::from("/tmp/first")));
+    }
+
+    #[test]
+    fn test_env_dir_list_unset_returns_empty() {
+        assert!(env_dir_list("TOKTRACK_DISCOVERY_LIST_UNSET_XYZ").is_empty());
+    }
+
+    #[test]
+    fn test_env_dir_list_splits_os_paths_and_preserves_spaces() {
+        let p1 = PathBuf::from("/tmp/dir one");
+        let p2 = PathBuf::from("/tmp/dir,two");
+        let joined = std::env::join_paths([&p1, &p2]).unwrap();
+        std::env::set_var("TOKTRACK_DISCOVERY_MULTI_1", &joined);
+        let got = env_dir_list("TOKTRACK_DISCOVERY_MULTI_1");
+        std::env::remove_var("TOKTRACK_DISCOVERY_MULTI_1");
+        assert_eq!(got, vec![p1, p2]);
+    }
+
+    #[test]
+    fn test_env_dir_list_skips_empty_and_whitespace_entries() {
+        let valid = PathBuf::from("/tmp/valid-root");
+        let joined = std::env::join_paths([
+            PathBuf::from(""),
+            PathBuf::from("   "),
+            valid.clone(),
+            PathBuf::from(""),
+        ])
+        .unwrap();
+        std::env::set_var("TOKTRACK_DISCOVERY_MULTI_EMPTY", &joined);
+        let got = env_dir_list("TOKTRACK_DISCOVERY_MULTI_EMPTY");
+        std::env::remove_var("TOKTRACK_DISCOVERY_MULTI_EMPTY");
+        assert_eq!(got, vec![valid]);
+    }
+
+    #[test]
+    fn test_env_dir_list_whitespace_only_returns_empty() {
+        std::env::set_var("TOKTRACK_DISCOVERY_MULTI_BLANK", "   ");
+        let got = env_dir_list("TOKTRACK_DISCOVERY_MULTI_BLANK");
+        std::env::remove_var("TOKTRACK_DISCOVERY_MULTI_BLANK");
+        assert!(got.is_empty());
     }
 }
