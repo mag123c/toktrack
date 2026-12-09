@@ -151,7 +151,7 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 | Qwen Code | ✅ | `~/.qwen/tmp/*/chats/` |
 | OpenCode | ✅ | `~/.local/share/opencode/storage/message/` |
 | PI Agent | ✅ | `~/.pi/agent/sessions/` |
-| Antigravity | ✅ | `~/.gemini/antigravity{,-ide,-cli}/conversations/*.db` |
+| Antigravity | ✅ | `~/.gemini/antigravity*/conversations/*.db` |
 | Grok CLI | ✅ | `~/.grok/sessions/*/*/updates.jsonl` |
 | Cline | ✅ | `~/.cline/data/sessions/*/*.messages.json` |
 
@@ -187,6 +187,7 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 | `COPILOT_HOME` | GitHub Copilot CLI | `~/.copilot` (+ `/session-state`) |
 | `CODEX_HOME` | Codex CLI (루트) | `~/.codex` (+ `/sessions`) |
 | `GEMINI_CLI_HOME` | Gemini CLI (홈 루트) | `~` (+ `/.gemini/tmp`) |
+| `ANTIGRAVITY_GEMINI_DIRS` | Antigravity (추가 `.gemini` 동급 루트, 기본 경로에 합산 · toktrack 전용) | 미설정 (Unix `:`, Windows `;` 구분; 각 경로 아래 `antigravity*/conversations/*.db` 탐색) |
 | `QWEN_HOME` | Qwen Code | `~/.qwen` (+ `/tmp`) |
 | `OPENCODE_DATA_DIR` / `XDG_DATA_HOME` | OpenCode | `~/.local/share/opencode` |
 | `PI_CODING_AGENT_SESSION_DIR` (이후 `PI_AGENT_DIR`) | PI Agent | `~/.pi/agent/sessions` |

@@ -55,7 +55,7 @@ brew install toktrack
 | Qwen Code | `~/.qwen/tmp/*/chats/` |
 | OpenCode | `~/.local/share/opencode/storage/message/` |
 | PI Agent | `~/.pi/agent/sessions/` |
-| Antigravity | `~/.gemini/antigravity{,-ide,-cli}/conversations/*.db` |
+| Antigravity | `~/.gemini/antigravity*/conversations/*.db` |
 | Grok CLI | `~/.grok/sessions/*/*/updates.jsonl` |
 | Cline | `~/.cline/data/sessions/*/*.messages.json` |
 

@@ -213,7 +213,7 @@ existing snapshot/cache for that remote.
 | Qwen Code | ✅ | `~/.qwen/tmp/*/chats/` |
 | OpenCode | ✅ | `~/.local/share/opencode/storage/message/` |
 | PI Agent | ✅ | `~/.pi/agent/sessions/` |
-| Antigravity | ✅ | `~/.gemini/antigravity{,-ide,-cli}/conversations/*.db` |
+| Antigravity | ✅ | `~/.gemini/antigravity*/conversations/*.db` |
 | Grok CLI | ✅ | `~/.grok/sessions/*/*/updates.jsonl` |
 | Cline | ✅ | `~/.cline/data/sessions/*/*.messages.json` |
 
@@ -253,6 +253,7 @@ Each source's data directory can be overridden (matching the upstream CLI's own 
 | `COPILOT_HOME` | GitHub Copilot CLI | `~/.copilot` (+ `/session-state`) |
 | `CODEX_HOME` | Codex CLI (root) | `~/.codex` (+ `/sessions`) |
 | `GEMINI_CLI_HOME` | Gemini CLI (home root) | `~` (+ `/.gemini/tmp`) |
+| `ANTIGRAVITY_GEMINI_DIRS` | Antigravity (extra `.gemini`-style roots, additive; toktrack-specific) | Unset (`:`-separated on Unix, `;`-separated on Windows; each scanned for `antigravity*/conversations/*.db`) |
 | `QWEN_HOME` | Qwen Code | `~/.qwen` (+ `/tmp`) |
 | `OPENCODE_DATA_DIR` / `XDG_DATA_HOME` | OpenCode | `~/.local/share/opencode` |
 | `PI_CODING_AGENT_SESSION_DIR` (then `PI_AGENT_DIR`) | PI Agent | `~/.pi/agent/sessions` |
