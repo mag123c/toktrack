@@ -86,7 +86,7 @@ const CACHE_VERSION: u32 = 24;
 const LAST_RUN_MARGIN_SECS: i64 = 3600;
 
 fn last_run_date_from(updated_at: i64) -> Option<NaiveDate> {
-    if updated_at <= 0 {
+    if updated_at <= LAST_RUN_MARGIN_SECS {
         return None;
     }
     chrono::DateTime::from_timestamp(updated_at - LAST_RUN_MARGIN_SECS, 0)
@@ -148,14 +148,28 @@ impl DailySummaryCacheService {
 
     /// Load cached summaries, compute missing dates, merge and deduplicate.
     /// Today is always recomputed. Returns (summaries, optional_warning).
+    #[allow(dead_code)] // Part of library API; used in tests
     pub fn load_or_compute(
         &self,
         cli: &str,
         entries: &[UsageEntry],
     ) -> Result<(Vec<DailySummary>, Option<CacheWarning>)> {
+        self.load_or_compute_with_staleness(cli, entries, false)
+    }
+
+    /// Like [`Self::load_or_compute`], but when `preserve_updated_at` is true
+    /// (e.g. reading an out-of-date snapshot after a failed remote sync), keeps
+    /// the previous `updated_at` watermark (or `0` if none existed) so files
+    /// delivered later with older mtimes are not skipped by the warm path.
+    pub fn load_or_compute_with_staleness(
+        &self,
+        cli: &str,
+        entries: &[UsageEntry],
+        preserve_updated_at: bool,
+    ) -> Result<(Vec<DailySummary>, Option<CacheWarning>)> {
         let today = Local::now().date_naive();
 
-        let (cached, warning) = self.load_past_summaries(cli, today);
+        let (cached, warning, prev_updated_at) = self.load_past_summaries(cli, today);
 
         let entry_dates: HashSet<NaiveDate> = entries.iter().map(|e| e.local_date()).collect();
 
@@ -183,7 +197,12 @@ impl DailySummaryCacheService {
         result.extend(new_summaries);
         result.sort_by_key(|s| s.date);
 
-        self.save_cache(cli, &result)?;
+        let updated_at = if preserve_updated_at {
+            prev_updated_at.unwrap_or(0)
+        } else {
+            chrono::Utc::now().timestamp()
+        };
+        self.save_cache(cli, &result, updated_at)?;
 
         Ok((result, warning))
     }
@@ -230,10 +249,10 @@ impl DailySummaryCacheService {
         &self,
         cli: &str,
         today: NaiveDate,
-    ) -> (Vec<DailySummary>, Option<CacheWarning>) {
+    ) -> (Vec<DailySummary>, Option<CacheWarning>, Option<i64>) {
         let path = self.cache_path(cli);
         if !path.exists() {
-            return (Vec::new(), None);
+            return (Vec::new(), None, None);
         }
 
         // Lock on separate .lock file for cross-process synchronization.
@@ -260,6 +279,7 @@ impl DailySummaryCacheService {
                         "Failed to read cache: {}",
                         e
                     ))),
+                    None,
                 );
             }
         };
@@ -276,6 +296,7 @@ impl DailySummaryCacheService {
                         "Corrupted cache file: {}",
                         e
                     ))),
+                    None,
                 );
             }
         };
@@ -293,6 +314,7 @@ impl DailySummaryCacheService {
             let _ = lf.unlock();
         }
 
+        let prev_updated_at = Some(cache.updated_at);
         let summaries: Vec<DailySummary> = cache
             .summaries
             .into_iter()
@@ -303,17 +325,17 @@ impl DailySummaryCacheService {
             })
             .collect();
 
-        (summaries, warning)
+        (summaries, warning, prev_updated_at)
     }
 
     /// Save using atomic write (temp file + rename) with exclusive lock.
-    fn save_cache(&self, cli: &str, summaries: &[DailySummary]) -> Result<()> {
+    fn save_cache(&self, cli: &str, summaries: &[DailySummary], updated_at: i64) -> Result<()> {
         fs::create_dir_all(&self.cache_dir)?;
 
         let cache = DailySummaryCache {
             cli: cli.to_string(),
             version: CACHE_VERSION,
-            updated_at: chrono::Utc::now().timestamp(),
+            updated_at,
             summaries: summaries.to_vec(),
         };
 

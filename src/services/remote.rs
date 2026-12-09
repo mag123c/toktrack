@@ -73,7 +73,7 @@ impl RemoteSourceService {
             .join(SESSIONS_DIR)
     }
 
-    fn sync_codex(&self, remote: &RemoteConfig, snapshot_dir: &Path) -> Result<()> {
+    fn sync_codex(&self, remote: &RemoteConfig, snapshot_dir: &Path) -> Result<bool> {
         fs::create_dir_all(snapshot_dir)?;
         let output = run_rsync(&build_rsync_args(remote, snapshot_dir))?;
 
@@ -86,9 +86,7 @@ impl RemoteSourceService {
             )));
         }
 
-        sync_codex_archive(remote, snapshot_dir);
-
-        Ok(())
+        Ok(sync_codex_archive(remote, snapshot_dir))
     }
 }
 
@@ -96,9 +94,10 @@ impl RemoteSourceService {
 ///
 /// Best effort on purpose: the sessions snapshot is already synced and usable,
 /// so a failure here warns and leaves it intact rather than failing the source.
-fn sync_codex_archive(remote: &RemoteConfig, snapshot_dir: &Path) {
+/// Returns `true` when the failure left the archive snapshot potentially stale.
+fn sync_codex_archive(remote: &RemoteConfig, snapshot_dir: &Path) -> bool {
     let Some(dest) = archive_snapshot_dir(snapshot_dir) else {
-        return;
+        return false;
     };
     let Some(spec) = remote_codex_archive_spec(remote) else {
         // The snapshot directory is always named `sessions`, so the parser keeps
@@ -106,7 +105,7 @@ fn sync_codex_archive(remote: &RemoteConfig, snapshot_dir: &Path) {
         // path. Drop the snapshot the way `--delete` drops removed sessions,
         // otherwise its usage is counted forever.
         discard_archive_snapshot(remote, &dest);
-        return;
+        return false;
     };
     // rsync creates the destination itself, so a host that never archived a
     // session leaves no empty directory behind.
@@ -114,15 +113,15 @@ fn sync_codex_archive(remote: &RemoteConfig, snapshot_dir: &Path) {
         Ok(output) => output,
         Err(e) => {
             warn_archive_sync_failed(remote, &e.to_string());
-            return;
+            return true;
         }
     };
     if output.status.success() {
-        return;
+        return false;
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    settle_failed_archive_sync(remote, &dest, output.status.code(), &stderr);
+    settle_failed_archive_sync(remote, &dest, output.status.code(), &stderr)
 }
 
 pub fn resolve_remote_names(
@@ -190,12 +189,16 @@ fn build_codex_source(remote: &RemoteConfig, snapshot_dir: PathBuf) -> SourceIns
 fn build_source_after_sync_attempt(
     remote: &RemoteConfig,
     snapshot_dir: PathBuf,
-    sync_result: Result<()>,
+    sync_result: Result<bool>,
 ) -> SourceInstance {
-    if let Err(error) = sync_result {
-        warn_sync_failed(remote, &snapshot_dir, &error);
-    }
-    build_codex_source(remote, snapshot_dir)
+    let stale = match sync_result {
+        Ok(archive_stale) => archive_stale,
+        Err(error) => {
+            warn_sync_failed(remote, &snapshot_dir, &error);
+            true
+        }
+    };
+    build_codex_source(remote, snapshot_dir).with_stale(stale)
 }
 
 pub fn build_rsync_args(remote: &RemoteConfig, snapshot_dir: &Path) -> Vec<OsString> {
@@ -275,12 +278,18 @@ fn archive_source_absent(code: Option<i32>) -> bool {
 /// for removed sessions; leaving it would keep counting usage the remote no
 /// longer has. Any other failure keeps the snapshot, which is still the best
 /// known state, and warns.
-fn settle_failed_archive_sync(remote: &RemoteConfig, dest: &Path, code: Option<i32>, stderr: &str) {
+fn settle_failed_archive_sync(
+    remote: &RemoteConfig,
+    dest: &Path,
+    code: Option<i32>,
+    stderr: &str,
+) -> bool {
     if archive_source_absent(code) {
         discard_archive_snapshot(remote, dest);
-        return;
+        return false;
     }
     warn_archive_sync_failed(remote, stderr.trim());
+    true
 }
 
 fn run_rsync(args: &[OsString]) -> Result<std::process::Output> {
@@ -470,6 +479,21 @@ mod tests {
 
         assert_eq!(source.id, "codex@devbox");
         assert_eq!(source.kind, "codex");
+        assert!(source.stale);
+
+        let archive_stale = build_source_after_sync_attempt(
+            remote,
+            PathBuf::from("/tmp/devbox/codex/sessions"),
+            Ok(true),
+        );
+        assert!(archive_stale.stale);
+
+        let fresh = build_source_after_sync_attempt(
+            remote,
+            PathBuf::from("/tmp/devbox/codex/sessions"),
+            Ok(false),
+        );
+        assert!(!fresh.stale);
     }
 
     #[test]

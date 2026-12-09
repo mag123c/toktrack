@@ -150,6 +150,10 @@ pub struct SourceInstance {
     pub label: String,
     pub kind: String,
     pub parser: Box<dyn CLIParser>,
+    /// True when this run is reading an incomplete or out-of-date snapshot
+    /// (for example after a failed remote sync), so the cache must keep its
+    /// previous `updated_at` watermark.
+    pub stale: bool,
 }
 
 impl SourceInstance {
@@ -166,6 +170,7 @@ impl SourceInstance {
             label: label.into(),
             kind: kind.into(),
             parser,
+            stale: false,
         }
     }
 
@@ -177,7 +182,14 @@ impl SourceInstance {
             label: kind.clone(),
             kind,
             parser,
+            stale: false,
         }
+    }
+
+    /// Mark whether this source's underlying snapshot is stale for this run.
+    pub fn with_stale(mut self, stale: bool) -> Self {
+        self.stale = stale;
+        self
     }
 }
 
