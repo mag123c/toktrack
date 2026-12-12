@@ -32,6 +32,9 @@ jobs:
   build-and-publish:
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: write
+      actions: write # release.yml dispatches publish-npm.yml
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}

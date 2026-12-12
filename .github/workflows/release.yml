@@ -148,43 +148,35 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # Dispatched rather than called: see publish-npm.yml. Waits for the result so
+  # a failed publish still fails the release run.
   publish-npm:
     name: Publish to npm
-    needs: build
+    needs: release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
 
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag }}
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Prepare npm package
+      - name: Dispatch and wait
         run: |
-          mkdir -p npm/bin
-          cp artifacts/toktrack-darwin-arm64/toktrack-darwin-arm64 npm/bin/
-          cp artifacts/toktrack-darwin-x64/toktrack-darwin-x64 npm/bin/
-          cp artifacts/toktrack-linux-x64/toktrack-linux-x64 npm/bin/
-          cp artifacts/toktrack-linux-arm64/toktrack-linux-arm64 npm/bin/
-          cp artifacts/toktrack-linux-musl-x64/toktrack-linux-musl-x64 npm/bin/
-          cp artifacts/toktrack-linux-musl-arm64/toktrack-linux-musl-arm64 npm/bin/
-          cp artifacts/toktrack-win32-x64.exe/toktrack-win32-x64.exe npm/bin/
-          chmod +x npm/bin/*
-
-      - name: Publish to npm
-        run: cd npm && npm publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          set -euo pipefail
+          run_id=$(gh api -X POST "repos/$REPO/actions/workflows/publish-npm.yml/dispatches" \
+            -f ref=main -f "inputs[tag]=$TAG" -F return_run_details=true \
+            --jq '.workflow_run_id')
+          echo "https://github.com/$REPO/actions/runs/$run_id"
+          while :; do
+            result=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '.status + " " + (.conclusion // "")')
+            [[ "$result" == completed* ]] && break
+            sleep 10
+          done
+          echo "$result"
+          [[ "$result" == "completed success" ]]
 
   bump-homebrew:
     name: Bump Homebrew Formula
