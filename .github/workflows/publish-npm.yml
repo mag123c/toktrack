@@ -1,0 +1,56 @@
+name: Publish to npm
+
+# npm trusted publishing (OIDC) matches the *top-level* workflow filename, so
+# this must only ever run via workflow_dispatch. Calling it with workflow_call
+# would present the caller's filename and npm would reject the publish.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Released tag to publish (e.g., v2.20.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish to npm
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+
+      # Trusted publishing needs npm >= 11.5.1, which Node 20 does not ship.
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Download release binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for f in \
+            toktrack-darwin-arm64 \
+            toktrack-darwin-x64 \
+            toktrack-linux-x64 \
+            toktrack-linux-arm64 \
+            toktrack-linux-musl-x64 \
+            toktrack-linux-musl-arm64 \
+            toktrack-win32-x64.exe; do
+            gh release download "$TAG" --pattern "$f" --dir npm/bin
+            chmod +x "npm/bin/$f"
+          done
+
+      - name: Publish to npm
+        run: cd npm && npm publish
