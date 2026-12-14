@@ -10,6 +10,20 @@ Ultra-fast token & cost tracker for Claude Code, GitHub Copilot CLI, Codex CLI, 
 
 ![toktrack overview](https://raw.githubusercontent.com/mag123c/toktrack/main/assets/demo.gif)
 
+## Your year in AI coding
+
+```bash
+npx toktrack recap
+```
+
+Save a 15-second vertical video to `toktrack-<year>-recap.mp4` in the current directory. It shows tokens including cache, estimated API cost, your top tools and your activity calendar. Costs reflect available pricing and may differ from your bill. Review the video before sharing.
+
+- If an older installation does not recognize the command, run `npx toktrack@latest recap`.
+- Use `npx toktrack recap --year 2025 -o my-2025.mp4` for a previous year. Existing files are preserved.
+- The first export uses npm to install the pinned renderer and FFmpeg in `~/.toktrack/recap/` (Node.js 18+). Later exports reuse them.
+- Rendering happens locally. The recap excludes SSH sources, prompts and project paths. It can only include history still available in local logs or the toktrack cache.
+- For the underlying data, run `toktrack recap --json` with any installation. For video, use the npm command above.
+
 ## Why toktrack?
 
 | Problem | Solution |

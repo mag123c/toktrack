@@ -276,7 +276,6 @@ impl DataLoaderService {
         let mut source_estimated: HashMap<String, bool> = HashMap::new();
         let mut source_summaries: HashMap<String, Vec<DailySummary>> = HashMap::new();
         let mut cache_warning = None;
-        let mut any_entries = false;
 
         for source in self.registry.sources() {
             let parser = source.parser.as_ref();
@@ -289,10 +288,13 @@ impl DataLoaderService {
                 }
             };
 
-            if entries.is_empty() {
+            let has_source_cache = self
+                .cache_service
+                .as_ref()
+                .is_some_and(|cs| cs.cache_path(&source.id).exists());
+            if entries.is_empty() && !has_source_cache {
                 continue;
             }
-            any_entries = true;
 
             let est = Self::batch_estimated(&entries);
             source_estimated
@@ -336,7 +338,7 @@ impl DataLoaderService {
             all_summaries.extend(summaries);
         }
 
-        if !any_entries {
+        if all_summaries.is_empty() {
             return Err(ToktrackError::Parse(
                 "No usage data found from any CLI".into(),
             ));
@@ -1328,6 +1330,108 @@ mod tests {
             .timestamp()
             .into();
         std::fs::write(&cache_path, cache.to_string()).unwrap();
+    }
+
+    fn mark_codex_cache_as_older_version(cache_dir: &std::path::Path) {
+        let path = cache_dir.join("codex_daily.json");
+        let mut cache: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        cache["version"] = 23.into();
+        std::fs::write(path, cache.to_string()).unwrap();
+    }
+
+    #[test]
+    fn cold_path_loads_past_days_from_an_older_cache_without_source_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let missing_dir = temp.path().join("missing-sessions");
+        let pricing_path = temp.path().join("pricing.json");
+        let old_day = Local::now().date_naive() - chrono::Duration::days(20);
+        seed_codex_cache(&cache_dir, old_day, 1_234);
+        mark_codex_cache_as_older_version(&cache_dir);
+        let cache = DailySummaryCacheService::with_cache_dir(cache_dir.clone());
+        let previous_run = cache.last_run_date("codex");
+
+        let result = make_codex_loader(missing_dir.clone(), cache_dir, &pricing_path, false)
+            .load()
+            .unwrap();
+
+        assert!(!missing_dir.exists());
+        assert_eq!(day_tokens(&result.summaries, old_day), 1_234);
+        assert_eq!(
+            day_tokens(&result.source_summaries["codex"], old_day),
+            1_234
+        );
+        assert_eq!(result.source_usage[0].total_tokens, 1_234);
+        assert_eq!(cache.last_run_date("codex"), previous_run);
+        assert!(cache.is_version_current("codex"));
+    }
+
+    #[test]
+    fn cold_path_combines_cache_only_source_with_live_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let missing_dir = temp.path().join("missing-sessions");
+        let live_dir = temp.path().join("live-sessions");
+        let pricing_path = temp.path().join("pricing.json");
+        let old_day = Local::now().date_naive() - chrono::Duration::days(20);
+        let live_day = old_day + chrono::Duration::days(2);
+        seed_codex_cache(&cache_dir, old_day, 1_234);
+        mark_codex_cache_as_older_version(&cache_dir);
+        write_rollout_at(
+            &live_dir.join("live.jsonl"),
+            &codex_rollout(&[(live_day, (50, 0, 0), (50, 0, 0))]),
+            live_day,
+        );
+
+        let mut service = make_codex_loader(missing_dir, cache_dir, &pricing_path, false);
+        service.registry = ParserRegistry::with_sources(vec![
+            SourceInstance::new(
+                "codex",
+                "codex",
+                "codex",
+                Box::new(CodexParser::with_data_dir(
+                    temp.path().join("missing-sessions"),
+                )),
+            ),
+            SourceInstance::new(
+                "live-codex",
+                "live-codex",
+                "codex",
+                Box::new(CodexParser::with_data_dir(live_dir)),
+            ),
+        ]);
+
+        let result = service.load().unwrap();
+
+        assert_eq!(day_tokens(&result.summaries, old_day), 1_234);
+        assert_eq!(day_tokens(&result.summaries, live_day), 50);
+        assert_eq!(
+            day_tokens(&result.source_summaries["codex"], old_day),
+            1_234
+        );
+        assert_eq!(
+            day_tokens(&result.source_summaries["live-codex"], live_day),
+            50
+        );
+    }
+
+    #[test]
+    fn cold_path_does_not_create_an_empty_cache_or_report_empty_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let pricing_path = temp.path().join("pricing.json");
+        let service = make_codex_loader(
+            temp.path().join("missing-sessions"),
+            cache_dir.clone(),
+            &pricing_path,
+            false,
+        );
+
+        let result = service.load();
+
+        assert!(matches!(result, Err(ToktrackError::Parse(_))));
+        assert!(!cache_dir.join("codex_daily.json").exists());
     }
 
     fn make_codex_loader(

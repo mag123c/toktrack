@@ -1,5 +1,7 @@
 //! CLI command handling
 
+mod recap;
+
 use std::path::PathBuf;
 
 use chrono::Local;
@@ -94,6 +96,24 @@ enum Commands {
     Audit {
         /// Output as JSON
         #[arg(long)]
+        json: bool,
+    },
+
+    /// Export a private annual usage recap as MP4 or aggregate JSON
+    #[command(
+        long_about = "Export a private annual usage recap. The npm launcher installs rendering dependencies on first use. Native binaries can export aggregate JSON with --json; use npx toktrack recap for MP4."
+    )]
+    Recap {
+        /// Local calendar year (default: current year)
+        #[arg(long)]
+        year: Option<i32>,
+
+        /// MP4 output path (default: toktrack-<year>-recap.mp4)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// Output aggregate-only JSON instead of rendering
+        #[arg(long, conflicts_with = "output")]
         json: bool,
     },
 
@@ -218,6 +238,9 @@ impl Cli {
                 svg,
             }) => Ok(run_report(week, month, days, svg, &remote_options)?),
             Some(Commands::Audit { json }) => Ok(run_audit(json, &remote_options)?),
+            Some(Commands::Recap { year, output, json }) => {
+                Ok(recap::run(year, output, json, &remote_options)?)
+            }
             Some(Commands::Remote { command }) => Ok(run_remote_config(command)?),
         }
     }
@@ -440,6 +463,17 @@ fn run_stats_json(remote_options: &RemoteOptions) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recap_accepts_year_output_and_json_options() {
+        assert!(Cli::try_parse_from(["toktrack", "recap", "--year", "2025", "--json",]).is_ok());
+        assert!(Cli::try_parse_from(["toktrack", "recap", "-o", "movie.mp4"]).is_ok());
+    }
+
+    #[test]
+    fn recap_json_rejects_output_file_option() {
+        assert!(Cli::try_parse_from(["toktrack", "recap", "--json", "-o", "movie.mp4"]).is_err());
+    }
 
     #[test]
     fn test_redact_project_paths_removes_paths_from_json() {

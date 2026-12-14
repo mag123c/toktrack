@@ -1,0 +1,10 @@
+Galmuri11 and Galmuri11 Bold are Latin and punctuation subsets of Galmuri
+by Lee Minseo (quiple). See Galmuri-LICENSE.txt for the SIL OFL 1.1.
+https://github.com/quiple/galmuri
+
+tools.png contains the GitHub Copilot, Gemini, Qwen, OpenCode, Pi,
+Antigravity, Grok and Cline marks from Lobe Icons 1.107.0, rendered on
+white circles for dark backgrounds. See LobeIcons-LICENSE.txt.
+https://github.com/lobehub/lobe-icons
+Product names and marks identify their respective tools. The two animated
+pets are illustrations and do not represent official endorsements.

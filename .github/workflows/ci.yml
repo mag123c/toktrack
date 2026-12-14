@@ -41,3 +41,17 @@ jobs:
 
       - name: Test
         run: cargo test --verbose
+
+      - name: Set up Node.js for recap
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Test recap scenes, runtime and export
+        shell: bash
+        run: node --test --test-concurrency=1 npm/test/*.test.cjs
+
+      - name: Export and decode an MP4 from the packed npm CLI
+        shell: bash
+        run: bash npm/test/packed-recap.sh
