@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.21.0](https://github.com/mag123c/toktrack/compare/v2.20.0...v2.21.0) (2026-12-14)
+
+
+### Features
+
+* **cli:** export an annual AI coding recap as a video ([#305](https://github.com/mag123c/toktrack/issues/305)) ([681a0ca](https://github.com/mag123c/toktrack/commit/681a0ca27a170fe9757b2d80d0bbfdfbe0ed33f7))
+
 ## [2.20.0](https://github.com/mag123c/toktrack/compare/v2.19.0...v2.20.0) (2026-12-09)
 
 
