@@ -16,24 +16,44 @@
 
 ## 연간 리캡 영상
 
+<p align="center">
+  <a href="https://github.com/user-attachments/assets/19fb3540-29fc-4cfa-bd5c-dd10eb80c020">
+    <picture>
+      <source media="(max-width: 600px)" srcset="assets/recap-mobile.gif">
+      <img src="assets/recap-preview.gif" alt="캐시 포함 토큰 178.69B, 사용량 1위 Claude Code, 활동일 342일을 보여 주는 toktrack 리캡 재생">
+    </picture>
+  </a>
+</p>
+
+이 컴퓨터에 남은 AI 코딩 기록으로 **내 15초 리캡 영상을 만들어 보세요.** 기록은 외부로 전송하지 않습니다.
+
 ```bash
-npx toktrack recap
+npx toktrack@latest recap
 ```
 
-현재 폴더에 15초 세로 영상 `toktrack-<연도>-recap.mp4`를 저장합니다. 캐시를 포함한 토큰 수, API 비용 추정치, 자주 쓴 도구와 활동 달력을 보여 줍니다. 비용은 확인 가능한 요금으로 계산해 실제 청구액과 다를 수 있습니다.
+영상의 API 비용 추정치는 실제 청구액과 다를 수 있습니다. 명령어에 `--hide-cost`를 추가하면 영상과 게시글 초안에서 비용을 모두 뺍니다.
 
-영상을 저장하면 터미널에 내 기록을 바탕으로 만든 영문 게시글 초안이 뜹니다. `[c]`로 글을 복사하고 `[f]`로 저장 위치를 열거나 `[p]`로 영상을 재생하세요. `[q]`를 누르면 종료합니다. toktrack은 글이나 영상을 자동으로 게시하지 않습니다.
+<details>
+<summary>전체 영상 재생 (15초, 소리 포함)</summary>
 
-- 비용을 영상과 글에서 모두 빼려면 `npx toktrack recap --hide-cost`를 실행하세요.
-- 저장 후 바로 종료하려면 `--no-share`를 추가하세요. CI에서 실행하거나 입출력을 리디렉션하면 메뉴를 자동으로 건너뜁니다.
+[소리와 함께 15초 영상 전체 보기](https://github.com/user-attachments/assets/19fb3540-29fc-4cfa-bd5c-dd10eb80c020)
 
-올해 이 컴퓨터에서 사용한 기록이 있으면 12월에 Overview를 처음 열 때 리캡 미리보기가 한 번 뜹니다. `c`로 `npx toktrack@latest recap`을 복사한 뒤 터미널에서 실행하면 영상을 저장합니다. `Esc`로 안내를 하단에 접고 `v`로 다시 열 수 있습니다. `x`를 누르면 올해는 하단 안내까지 숨깁니다.
+</details>
 
-- 예전 설치본에서 명령을 인식하지 못하면 위의 `@latest` 명령을 실행하세요.
-- 이전 연도를 지정하려면 `npx toktrack recap --year 2025 -o my-2025.mp4`를 실행하세요. 기존 파일은 덮어쓰지 않습니다.
-- 처음 영상을 만들 때 npm이 렌더링 도구와 FFmpeg를 `~/.toktrack/recap/`에 설치합니다. Node.js 18 이상이 필요합니다.
-- 로컬 로그와 toktrack 캐시에 남은 기록으로 내 컴퓨터에서 영상을 만듭니다. SSH 원격 기록, 프롬프트와 프로젝트 경로는 포함하지 않습니다.
-- 집계 데이터는 모든 설치 방식에서 `toktrack recap --json`으로 확인할 수 있습니다. 영상은 위의 npm 명령으로 만드세요.
+<details>
+<summary>저장 옵션, 단축키와 포함되는 데이터</summary>
+
+현재 폴더에 `toktrack-<연도>-recap.mp4`라는 이름으로 세로 영상을 저장합니다. 기존 파일은 덮어쓰지 않습니다. 저장 후 `[c]`로 영문 게시글 초안을 복사하고 `[f]`로 저장 위치를 열거나 `[p]`로 영상을 재생하세요. `[q]`를 누르면 종료합니다. 글이나 영상을 자동으로 게시하지 않습니다.
+
+- **연도와 파일 이름을 지정하려면** `npx toktrack@latest recap --year 2025 -o my-2025.mp4`를 실행하세요.
+- **저장 후 바로 종료하려면** `--no-share`를 추가하세요. CI에서 실행하거나 입출력을 리디렉션하면 메뉴를 자동으로 건너뜁니다.
+- **집계 데이터만 보려면** 설치 방식과 관계없이 `toktrack recap --json`을 실행하세요. 영상은 위의 npm 명령으로 만드세요.
+
+처음 영상을 만들 때는 Node.js 18 이상이 필요합니다. npm이 렌더링 도구와 FFmpeg를 `~/.toktrack/recap/`에 설치하며, 다음부터는 그대로 사용합니다. 로컬 로그와 toktrack 캐시에 남은 기록만 집계합니다. SSH 원격 기록, 프롬프트, 프로젝트 경로는 영상과 게시글에 포함하지 않습니다.
+
+올해 이 컴퓨터에서 사용한 기록이 있으면 12월에 Overview를 처음 열 때 미리보기가 한 번 뜹니다. `[c]`로 영상 생성 명령을 복사하세요. `Esc`로 안내를 하단에 접고 `[v]`로 다시 열 수 있습니다. `[x]`를 누르면 올해는 하단 안내까지 숨깁니다.
+
+</details>
 
 ## 왜 toktrack인가?
 
