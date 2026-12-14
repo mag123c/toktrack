@@ -7,8 +7,9 @@ use chrono::{Datelike, Local, NaiveDate};
 use serde::Serialize;
 
 use crate::services::data_loader::LoadResult;
+use crate::services::recap::{day_has_unpriced_usage, is_local_source, model_tokens, token_total};
 use crate::services::{display_name, normalize_model_name, DataLoaderService, RemoteOptions};
-use crate::types::{DailySummary, ModelUsage, Result, ToktrackError};
+use crate::types::{Result, ToktrackError};
 
 #[derive(Debug, Serialize)]
 struct RecapDay {
@@ -40,24 +41,6 @@ struct RecapData {
     model: Option<String>,
     cost_usd: Option<f64>,
     cost_coverage: CostCoverage,
-}
-
-fn token_total(summary: &DailySummary) -> u64 {
-    summary
-        .total_input_tokens
-        .saturating_add(summary.total_output_tokens)
-        .saturating_add(summary.total_cache_read_tokens)
-        .saturating_add(summary.total_cache_creation_tokens)
-        .saturating_add(summary.total_reasoning_tokens)
-}
-
-fn model_tokens(model: &ModelUsage) -> u64 {
-    model
-        .input_tokens
-        .saturating_add(model.output_tokens)
-        .saturating_add(model.cache_read_tokens)
-        .saturating_add(model.cache_creation_tokens)
-        .saturating_add(model.reasoning_tokens)
 }
 
 fn safe_model_name(key: &str) -> Option<String> {
@@ -122,7 +105,7 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
     let mut days = Vec::new();
     let mut models: HashMap<String, u64> = HashMap::new();
     let mut cost = 0.0;
-    let mut has_unpriced_usage = false;
+    let mut any_unpriced_usage = false;
     for day in loaded
         .summaries
         .iter()
@@ -137,8 +120,8 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
             date: day.date,
             tokens,
         });
-        if day.total_cost_usd == 0.0 {
-            has_unpriced_usage = true;
+        if day_has_unpriced_usage(day) {
+            any_unpriced_usage = true;
         }
         for (key, usage) in &day.models {
             let tokens = model_tokens(usage);
@@ -148,9 +131,6 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
             let model = normalize_model_name(key.split("::").next().unwrap_or(key));
             let current = models.entry(model).or_default();
             *current = current.saturating_add(tokens);
-            if usage.cost_usd == 0.0 {
-                has_unpriced_usage = true;
-            }
         }
     }
     days.sort_by_key(|day| day.date);
@@ -158,26 +138,16 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
     let mut tools: Vec<RecapTool> = loaded
         .source_summaries
         .iter()
-        .filter(|(id, _)| {
-            matches!(
-                id.as_str(),
-                "claude-code"
-                    | "copilot"
-                    | "codex"
-                    | "gemini"
-                    | "qwen"
-                    | "opencode"
-                    | "pi-agent"
-                    | "antigravity"
-                    | "grok"
-                    | "cline"
-            )
-        })
+        .filter(|(id, _)| is_local_source(id))
         .filter_map(|(id, summaries)| {
-            let tokens = summaries
+            let mut tokens = 0_u64;
+            for day in summaries
                 .iter()
                 .filter(|day| day.date.year() == year && day.date <= end)
-                .fold(0_u64, |acc, day| acc.saturating_add(token_total(day)));
+            {
+                tokens = tokens.saturating_add(token_total(day));
+                any_unpriced_usage |= day_has_unpriced_usage(day);
+            }
             (tokens > 0).then(|| RecapTool {
                 id: id.clone(),
                 tokens,
@@ -192,7 +162,7 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
         .and_then(|(name, _)| safe_model_name(&name));
 
     let cost_usd = (cost > 0.0).then_some(cost);
-    let cost_coverage = match (cost_usd.is_some(), has_unpriced_usage) {
+    let cost_coverage = match (cost_usd.is_some(), any_unpriced_usage) {
         (false, _) => CostCoverage::Unavailable,
         (true, true) => CostCoverage::Partial,
         (true, false) => CostCoverage::Unknown,
@@ -309,6 +279,7 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::Aggregator;
     use crate::types::{DailySummary, ModelUsage, SourceUsage};
     use std::collections::HashMap;
 
@@ -556,5 +527,78 @@ mod tests {
         assert_eq!(json["cost_usd"], 0.4);
         assert_eq!(json["cost_coverage"], "unknown");
         assert!(!json.as_object().unwrap().contains_key("partial_cost"));
+    }
+
+    #[test]
+    fn recap_marks_unpriced_local_source_partial_after_same_model_merge() {
+        let unpriced = day((2025, 9, 1), 5, 0.0, "gpt-5");
+        let priced = day((2025, 9, 1), 7, 0.3, "gpt-5");
+        let remote = day((2025, 9, 1), 100, 0.0, "gpt-5");
+        let loaded = LoadResult {
+            summaries: Aggregator::merge_by_date(vec![unpriced.clone(), priced.clone()]),
+            source_usage: Vec::new(),
+            source_summaries: HashMap::from([
+                ("codex".into(), vec![unpriced]),
+                ("antigravity".into(), vec![priced]),
+                ("codex@devbox".into(), vec![remote]),
+            ]),
+            cache_warning: None,
+        };
+
+        let json = serde_json::to_value(build_data(
+            2025,
+            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+            &loaded,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            json["days"],
+            serde_json::json!([{"date":"2025-09-01","tokens":12}])
+        );
+        assert_eq!(json["cost_usd"], 0.3);
+        assert_eq!(json["cost_coverage"], "partial");
+        assert_eq!(json["tools"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn recap_coverage_ignores_remote_outside_year_future_and_zero_token_days() {
+        let priced = day((2025, 12, 14), 7, 0.3, "gpt-5");
+        let last_year = day((2024, 12, 31), 5, 0.0, "gpt-5");
+        let future = day((2025, 12, 15), 5, 0.0, "gpt-5");
+        let zero = day((2025, 12, 13), 0, 0.0, "gpt-5");
+        let remote = day((2025, 12, 14), 5, 0.0, "gpt-5");
+        let loaded = LoadResult {
+            summaries: vec![
+                priced.clone(),
+                last_year.clone(),
+                future.clone(),
+                zero.clone(),
+            ],
+            source_usage: Vec::new(),
+            source_summaries: HashMap::from([
+                ("codex".into(), vec![priced, last_year, future, zero]),
+                ("codex@devbox".into(), vec![remote]),
+            ]),
+            cache_warning: None,
+        };
+
+        let json = serde_json::to_value(build_data(
+            2025,
+            NaiveDate::from_ymd_opt(2025, 12, 14).unwrap(),
+            &loaded,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            json["days"],
+            serde_json::json!([{"date":"2025-12-14","tokens":7}])
+        );
+        assert_eq!(json["cost_usd"], 0.3);
+        assert_eq!(json["cost_coverage"], "unknown");
+        assert_eq!(
+            json["tools"],
+            serde_json::json!([{"id":"codex","tokens":7}])
+        );
     }
 }

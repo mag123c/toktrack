@@ -26,7 +26,9 @@ npx toktrack recap
 
 Save a 15-second vertical video to `toktrack-<year>-recap.mp4` in the current directory. It shows tokens including cache, estimated API cost, your top tools and your activity calendar. Costs reflect available pricing and may differ from your bill. Review the video before sharing.
 
-- If an older installation does not recognize the command, run `npx toktrack@latest recap`.
+In December, Overview opens a recap preview once if you have local usage this year. Press `c` to copy `npx toktrack@latest recap`, then run it in your shell to save the video. Press `Esc` to collapse the preview to the footer, `v` to reopen it, or `x` to hide both for the rest of the year.
+
+- Use the `@latest` command if your installation predates video export.
 - Use `npx toktrack recap --year 2025 -o my-2025.mp4` for a previous year. Existing files are preserved.
 - The first export uses npm to install the pinned renderer and FFmpeg in `~/.toktrack/recap/` (Node.js 18+). Later exports reuse them.
 - Rendering happens locally. The recap excludes SSH sources, prompts and project paths. It can only include history still available in local logs or the toktrack cache.

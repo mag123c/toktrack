@@ -4,20 +4,23 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chrono::Datelike;
 use chrono::{Local, NaiveDate};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     buffer::Buffer, layout::Rect, style::Style, widgets::Widget, DefaultTerminal, Frame,
 };
 
+use super::recap::{copy_command, RecapPrompt};
 use super::theme::Theme;
 
 use crate::parsers::ParserRegistry;
 use crate::services::audit::{self, AuditReport};
 use crate::services::config::ConfigService;
 use crate::services::project_roots::{self, ProjectLinks};
+use crate::services::recap::RecapSummary;
 use crate::services::update_checker::{check_for_update, execute_update, UpdateCheckResult};
 use crate::services::worktrees;
 use crate::services::{
@@ -35,6 +38,7 @@ use super::widgets::{
     overview::{Overview, OverviewData},
     projects::{project_display_name, usage_since, ProjectPeriod, ProjectsData, ProjectsView},
     quit_confirm::{QuitConfirmPopup, QuitConfirmState},
+    recap::{can_show_footer, can_show_modal, render_footer, render_modal, CopyStatus},
     source_detail::SourceDetailView,
     spinner::{LoadingStage, Spinner},
     stats::StatsView,
@@ -92,6 +96,7 @@ pub enum AppState {
 
 /// Loaded application data
 pub struct AppData {
+    pub recap: Option<RecapSummary>,
     pub total: TotalSummary,
     pub daily_tokens: Vec<(NaiveDate, u64)>,
     pub models_data: ModelsData,
@@ -258,6 +263,11 @@ pub struct App {
     theme: Theme,
     quit_confirm: Option<QuitConfirmState>,
     model_breakdown: Option<ModelBreakdownState>,
+    recap_prompt: RecapPrompt,
+    recap_copy_status: CopyStatus,
+    recap_copy_until: Option<Instant>,
+    recap_hide_notice_until: Option<Instant>,
+    terminal_width: u16,
     terminal_height: u16,
     /// Remote options retained for the on-demand audit computation.
     remote_options: RemoteOptions,
@@ -310,6 +320,11 @@ impl App {
             theme,
             quit_confirm: None,
             model_breakdown: None,
+            recap_prompt: RecapPrompt::default(),
+            recap_copy_status: CopyStatus::Idle,
+            recap_copy_until: None,
+            recap_hide_notice_until: None,
+            terminal_width: 80,
             terminal_height: 24,
             remote_options: config.remote_options.clone(),
             audit: None,
@@ -432,7 +447,12 @@ impl App {
 
     /// Handle keyboard and resize events
     pub fn handle_event(&mut self, event: Event) {
-        if let Event::Resize(_, h) = event {
+        self.handle_event_at(event, Local::now().date_naive());
+    }
+
+    fn handle_event_at(&mut self, event: Event, today: NaiveDate) {
+        if let Event::Resize(w, h) = event {
+            self.terminal_width = w;
             self.terminal_height = h;
             return;
         }
@@ -443,6 +463,16 @@ impl App {
                     return;
                 }
 
+                if self.recap_surface(today) == Some(true) {
+                    if key.modifiers.is_empty() {
+                        self.handle_recap_key(key.code, today);
+                    }
+                    return;
+                }
+                if key.modifiers.is_empty() && self.handle_recap_key(key.code, today) {
+                    return;
+                }
+
                 match &self.view_mode {
                     ViewMode::Dashboard { .. } => self.handle_dashboard_event(key.code),
                     ViewMode::SourceDetail { .. } | ViewMode::ProjectDetail { .. } => {
@@ -450,6 +480,131 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    fn recap_summary(&self, today: NaiveDate) -> Option<&RecapSummary> {
+        if today.month() != 12
+            || !matches!(self.view_mode, ViewMode::Dashboard { tab: Tab::Overview })
+        {
+            return None;
+        }
+        match &self.state {
+            AppState::Ready { data } => data
+                .recap
+                .as_ref()
+                .filter(|recap| recap.year == today.year()),
+            _ => None,
+        }
+    }
+
+    fn recap_surface(&self, today: NaiveDate) -> Option<bool> {
+        if self.update_status != UpdateStatus::Resolved
+            || self.quit_confirm.is_some()
+            || self.model_breakdown.is_some()
+            || self.show_help
+        {
+            return None;
+        }
+        let recap = self.recap_summary(today)?;
+        if self.recap_prompt.year != Some(recap.year)
+            || !self.recap_prompt.shown
+            || self.recap_prompt.hidden
+        {
+            return None;
+        }
+        let fits = can_show_modal(self.terminal_width, self.terminal_height);
+        if self.recap_prompt.open && fits {
+            Some(true)
+        } else if can_show_footer(self.terminal_width, self.terminal_height) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn sync_recap_prompt(&mut self, today: NaiveDate) {
+        if self.update_status != UpdateStatus::Resolved
+            || self.quit_confirm.is_some()
+            || self.model_breakdown.is_some()
+            || self.show_help
+            || !can_show_modal(self.terminal_width, self.terminal_height)
+        {
+            return;
+        }
+        if let Some(year) = self.recap_summary(today).map(|recap| recap.year) {
+            if self.recap_prompt.year != Some(year) {
+                self.recap_copy_status = CopyStatus::Idle;
+                self.recap_hide_notice_until = None;
+            }
+            self.recap_prompt.offer(year);
+        }
+    }
+
+    fn handle_recap_key(&mut self, code: KeyCode, today: NaiveDate) -> bool {
+        let Some(is_modal) = self.recap_surface(today) else {
+            return false;
+        };
+        let year = self.recap_prompt.year.expect("visible recap has a year");
+        match code {
+            KeyCode::Esc if is_modal => self.recap_prompt.fold(),
+            KeyCode::Char('v') if !is_modal => self.recap_prompt.reopen(),
+            KeyCode::Char('x') => {
+                self.recap_hide_notice_until = if self.recap_prompt.hide(year) {
+                    None
+                } else {
+                    Some(Instant::now() + Duration::from_secs(3))
+                };
+            }
+            KeyCode::Char('c') => {
+                self.recap_copy_status = if copy_command() {
+                    CopyStatus::Copied
+                } else {
+                    CopyStatus::Failed
+                };
+                self.recap_copy_until = Some(Instant::now() + Duration::from_secs(3));
+            }
+            _ => return is_modal,
+        }
+        true
+    }
+
+    fn expire_recap_copy_status(&mut self, now: Instant) {
+        if self.recap_copy_until.is_some_and(|until| now >= until) {
+            self.recap_copy_status = CopyStatus::Idle;
+            self.recap_copy_until = None;
+        }
+        if self
+            .recap_hide_notice_until
+            .is_some_and(|until| now >= until)
+        {
+            self.recap_hide_notice_until = None;
+        }
+    }
+
+    fn render_recap_hide_notice(&self, area: Rect, buf: &mut Buffer, today: NaiveDate) {
+        if self.recap_hide_notice_until.is_none()
+            || self.update_status != UpdateStatus::Resolved
+            || self.quit_confirm.is_some()
+            || self.model_breakdown.is_some()
+            || self.show_help
+            || !self.recap_prompt.hidden
+            || self.recap_prompt.year != Some(today.year())
+            || self.recap_summary(today).is_none()
+            || !can_show_footer(area.width, area.height)
+        {
+            return;
+        }
+        let message = "Recap hidden for this session. Save failed.";
+        let width = message.len() as u16;
+        if area.width >= width {
+            let x = area.x + (area.width - width) / 2;
+            buf.set_string(
+                x,
+                area.bottom() - 2,
+                message,
+                Style::default().fg(self.theme.error()),
+            );
         }
     }
 
@@ -644,6 +799,10 @@ impl App {
         if let Some(Ok(Some(config))) = path.as_deref().map(ConfigService::load_optional) {
             self.project_roots = config.project_roots;
         }
+        self.recap_prompt = RecapPrompt::load(
+            path.as_ref()
+                .map(|path| path.with_file_name("recap-prompt.toml")),
+        );
         self.config_path = path;
         self.refresh_project_roots();
     }
@@ -1285,6 +1444,18 @@ impl Widget for &App {
                     let popup_area = ModelBreakdownPopup::centered_area(area, state.models.len());
                     ModelBreakdownPopup::new(state, self.theme).render(popup_area, buf);
                 }
+
+                if let (Some(recap), Some(is_modal)) = (
+                    self.recap_summary(Local::now().date_naive()),
+                    self.recap_surface(Local::now().date_naive()),
+                ) {
+                    if is_modal {
+                        render_modal(area, buf, self.theme, recap, self.recap_copy_status);
+                    } else {
+                        render_footer(area, buf, self.theme, recap, self.recap_copy_status);
+                    }
+                }
+                self.render_recap_hide_notice(area, buf, Local::now().date_naive());
             }
             AppState::Error { message } => {
                 let y = area.y + area.height / 2;
@@ -1395,6 +1566,12 @@ fn build_app_data_from_summaries(
     project_roots: &[String],
     mut project_links: ProjectLinks,
 ) -> Result<Box<AppData>, String> {
+    let today = Local::now().date_naive();
+    let recap = if today.month() == 12 {
+        RecapSummary::from_sources(&source_summaries, today)
+    } else {
+        None
+    };
     let total = Aggregator::total_from_daily(&summaries);
 
     let daily_tokens: Vec<(NaiveDate, u64)> = summaries
@@ -1445,6 +1622,7 @@ fn build_app_data_from_summaries(
     }
 
     let mut data = Box::new(AppData {
+        recap,
         total,
         daily_tokens,
         models_data,
@@ -1471,7 +1649,9 @@ fn build_app_data_from_summaries(
 fn run_app(terminal: &mut DefaultTerminal, config: TuiConfig, theme: Theme) -> anyhow::Result<()> {
     let mut app = App::new(config, theme);
     app.attach_config(ConfigService::default_config_path().ok());
-    app.terminal_height = terminal.size()?.height;
+    let size = terminal.size()?;
+    app.terminal_width = size.width;
+    app.terminal_height = size.height;
 
     app.start_data_load();
 
@@ -1484,6 +1664,11 @@ fn run_app(terminal: &mut DefaultTerminal, config: TuiConfig, theme: Theme) -> a
     let (execute_tx, execute_rx) = mpsc::channel();
 
     loop {
+        let size = terminal.size()?;
+        app.terminal_width = size.width;
+        app.terminal_height = size.height;
+        app.expire_recap_copy_status(Instant::now());
+        app.sync_recap_prompt(Local::now().date_naive());
         terminal.draw(|frame| app.draw(frame))?;
 
         if app.should_quit() {
@@ -1597,6 +1782,7 @@ mod tests {
 
         app.state = AppState::Ready {
             data: Box::new(AppData {
+                recap: None,
                 total: crate::types::TotalSummary::default(),
                 daily_tokens,
                 models_data,
@@ -1912,6 +2098,210 @@ mod tests {
         app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
     }
 
+    fn december(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+    }
+
+    fn make_recap_app() -> App {
+        let mut app = make_ready_app();
+        if let AppState::Ready { data } = &mut app.state {
+            data.recap = Some(RecapSummary {
+                year: 2026,
+                tokens: 42,
+                cost_usd: Some(0.5),
+                partial: false,
+            });
+        }
+        app.update_status = UpdateStatus::Resolved;
+        app
+    }
+
+    #[test]
+    fn recap_opens_once_in_december_and_folds_on_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut first = make_recap_app();
+        first.attach_config(Some(path.clone()));
+        first.sync_recap_prompt(december(14));
+        assert_eq!(first.recap_surface(december(14)), Some(true));
+        first.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            december(14),
+        );
+        assert_eq!(first.recap_surface(december(14)), Some(false));
+
+        let mut second = make_recap_app();
+        second.attach_config(Some(path));
+        second.sync_recap_prompt(december(14));
+        assert_eq!(second.recap_surface(december(14)), Some(false));
+        second.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE)),
+            december(14),
+        );
+        assert_eq!(second.recap_surface(december(14)), Some(true));
+    }
+
+    #[test]
+    fn recap_hide_persists_for_the_year() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut first = make_recap_app();
+        first.attach_config(Some(path.clone()));
+        first.sync_recap_prompt(december(14));
+        first.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            december(14),
+        );
+        assert_eq!(first.recap_surface(december(14)), None);
+
+        let mut second = make_recap_app();
+        second.attach_config(Some(path));
+        second.sync_recap_prompt(december(14));
+        assert_eq!(second.recap_surface(december(14)), None);
+    }
+
+    #[test]
+    fn recap_waits_for_eligible_overview_and_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = make_recap_app();
+        app.attach_config(Some(dir.path().join("config.toml")));
+        app.sync_recap_prompt(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
+        assert!(!app.recap_prompt.shown);
+        app.set_tab(Tab::Stats);
+        app.sync_recap_prompt(december(14));
+        assert!(!app.recap_prompt.shown);
+        app.set_tab(Tab::Overview);
+        app.terminal_width = 40;
+        app.sync_recap_prompt(december(14));
+        assert!(!app.recap_prompt.shown);
+        assert_eq!(app.recap_surface(december(14)), None);
+        app.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            december(14),
+        );
+        assert!(!app.recap_prompt.hidden);
+        app.terminal_width = 80;
+        app.sync_recap_prompt(december(14));
+        assert_eq!(app.recap_surface(december(14)), Some(true));
+    }
+
+    #[test]
+    fn recap_stays_behind_update_and_help_overlays() {
+        let mut app = make_recap_app();
+        app.update_status = UpdateStatus::Checking;
+        app.sync_recap_prompt(december(14));
+        assert!(!app.recap_prompt.shown);
+        app.update_status = UpdateStatus::Available {
+            current: "1".into(),
+            latest: "2".into(),
+        };
+        app.sync_recap_prompt(december(14));
+        assert!(!app.recap_prompt.shown);
+        app.update_status = UpdateStatus::Resolved;
+        app.show_help = true;
+        app.sync_recap_prompt(december(14));
+        assert!(!app.recap_prompt.shown);
+        app.show_help = false;
+        app.sync_recap_prompt(december(14));
+        app.show_help = true;
+        assert_eq!(app.recap_surface(december(14)), None);
+    }
+
+    #[test]
+    fn recap_copy_feedback_expires_after_three_seconds() {
+        let mut app = make_recap_app();
+        let now = Instant::now();
+        app.recap_copy_status = CopyStatus::Copied;
+        app.recap_copy_until = Some(now + Duration::from_secs(3));
+        app.expire_recap_copy_status(now + Duration::from_secs(2));
+        assert_eq!(app.recap_copy_status, CopyStatus::Copied);
+        app.expire_recap_copy_status(now + Duration::from_secs(3));
+        assert_eq!(app.recap_copy_status, CopyStatus::Idle);
+    }
+
+    #[test]
+    fn recap_modal_blocks_dashboard_keys_until_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = make_recap_app();
+        app.attach_config(Some(dir.path().join("config.toml")));
+        app.sync_recap_prompt(december(14));
+        app.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            december(14),
+        );
+        assert_eq!(app.current_tab(), Tab::Overview);
+        app.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            december(14),
+        );
+        app.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            december(14),
+        );
+        assert_eq!(app.current_tab(), Tab::Stats);
+        assert_eq!(app.recap_surface(december(14)), None);
+    }
+
+    #[test]
+    fn recap_modal_keeps_ctrl_c_quit_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = make_recap_app();
+        app.attach_config(Some(dir.path().join("config.toml")));
+        app.sync_recap_prompt(december(14));
+        app.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            december(14),
+        );
+        assert!(app.quit_confirm.is_some());
+        assert_eq!(app.recap_copy_status, CopyStatus::Idle);
+    }
+
+    #[test]
+    fn recap_requires_nonempty_current_year_summary() {
+        let mut app = make_ready_app();
+        app.update_status = UpdateStatus::Resolved;
+        app.sync_recap_prompt(december(14));
+        assert!(!app.recap_prompt.shown);
+        assert_eq!(app.recap_surface(december(14)), None);
+    }
+
+    #[test]
+    fn recap_without_state_path_uses_footer_without_auto_modal() {
+        let mut app = make_recap_app();
+        app.sync_recap_prompt(december(14));
+        assert_eq!(app.recap_surface(december(14)), Some(false));
+    }
+
+    #[test]
+    fn failed_hide_shows_short_notice_and_preserves_overview() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("not-a-directory");
+        std::fs::write(&parent, "keep").unwrap();
+        let mut app = make_recap_app();
+        app.attach_config(Some(parent.join("config.toml")));
+        app.sync_recap_prompt(december(14));
+        assert_eq!(app.recap_surface(december(14)), Some(false));
+
+        app.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            december(14),
+        );
+        assert!(app.recap_prompt.hidden);
+        assert_eq!(app.recap_surface(december(14)), None);
+        assert!(app.recap_hide_notice_until.is_some());
+        let area = Rect::new(0, 0, 52, 14);
+        let mut buf = Buffer::empty(area);
+        app.render_recap_hide_notice(area, &mut buf, december(14));
+        let row: String = (0..area.width)
+            .map(|x| buf[(x, area.bottom() - 2)].symbol())
+            .collect();
+        assert!(row.contains("Recap hidden for this session. Save failed."));
+        assert_eq!(std::fs::read_to_string(parent).unwrap(), "keep");
+
+        app.expire_recap_copy_status(Instant::now() + Duration::from_secs(4));
+        assert!(app.recap_hide_notice_until.is_none());
+    }
+
     /// Date of the first row of the daily table in its current order.
     fn first_daily_date(app: &App) -> chrono::NaiveDate {
         match &app.state {
@@ -2190,6 +2580,7 @@ mod tests {
         let models_data = ModelsData::from_model_usage(&HashMap::new());
 
         app.pending_data = Some(Ok(Box::new(AppData {
+            recap: None,
             total: crate::types::TotalSummary::default(),
             daily_tokens,
             models_data,
@@ -3185,6 +3576,7 @@ mod tests {
         use chrono::NaiveDate;
         let empty: Vec<DailySummary> = vec![];
         Box::new(AppData {
+            recap: None,
             total: crate::types::TotalSummary::default(),
             daily_tokens: vec![(NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(), marker)],
             models_data: ModelsData::from_model_usage(&HashMap::new()),
