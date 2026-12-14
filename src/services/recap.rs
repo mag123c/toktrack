@@ -4,13 +4,6 @@ use chrono::{Datelike, NaiveDate};
 
 use crate::types::{DailySummary, ModelUsage};
 
-#[derive(Default)]
-struct CostDay<'a> {
-    tokens: u64,
-    cost: f64,
-    models: HashMap<&'a str, (u64, f64)>,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecapSummary {
     pub year: i32,
@@ -24,7 +17,9 @@ impl RecapSummary {
         sources: &HashMap<String, Vec<DailySummary>>,
         today: NaiveDate,
     ) -> Option<Self> {
-        let mut by_date: HashMap<NaiveDate, CostDay<'_>> = HashMap::new();
+        let mut tokens = 0_u64;
+        let mut cost = 0.0;
+        let mut partial = false;
 
         for (source, days) in sources {
             if !is_local_source(source) {
@@ -34,25 +29,9 @@ impl RecapSummary {
                 if day.date.year() != today.year() || day.date > today {
                     continue;
                 }
-                let aggregate = by_date.entry(day.date).or_default();
-                aggregate.cost += day.total_cost_usd;
-                aggregate.tokens = aggregate.tokens.saturating_add(token_total(day));
-                for (name, model) in &day.models {
-                    let entry = aggregate.models.entry(name.as_str()).or_default();
-                    entry.0 = entry.0.saturating_add(model_tokens(model));
-                    entry.1 += model.cost_usd;
-                }
-            }
-        }
-
-        let mut tokens = 0_u64;
-        let mut cost = 0.0;
-        let mut partial = false;
-        for day in by_date.values() {
-            tokens = tokens.saturating_add(day.tokens);
-            cost += day.cost;
-            if day.tokens > 0 && has_unpriced_usage(day.cost, day.models.values().copied()) {
-                partial = true;
+                cost += day.total_cost_usd;
+                tokens = tokens.saturating_add(token_total(day));
+                partial |= day_has_unpriced_usage(day);
             }
         }
 
@@ -126,11 +105,13 @@ pub(crate) fn token_total(day: &DailySummary) -> u64 {
         .saturating_add(day.total_reasoning_tokens)
 }
 
-pub(crate) fn has_unpriced_usage(
-    day_cost: f64,
-    mut models: impl Iterator<Item = (u64, f64)>,
-) -> bool {
-    day_cost == 0.0 || models.any(|(tokens, cost)| tokens > 0 && cost == 0.0)
+pub(crate) fn day_has_unpriced_usage(day: &DailySummary) -> bool {
+    token_total(day) > 0
+        && (day.total_cost_usd == 0.0
+            || day
+                .models
+                .values()
+                .any(|model| model_tokens(model) > 0 && model.cost_usd == 0.0))
 }
 
 pub(crate) fn model_tokens(model: &ModelUsage) -> u64 {
@@ -211,14 +192,14 @@ mod tests {
             (
                 "codex".into(),
                 vec![
-                    day((2025, 12, 31), [100, 0, 0, 0, 0], 20.0, 20.0),
+                    day((2025, 12, 31), [100, 0, 0, 0, 0], 0.0, 0.0),
                     day((2026, 1, 1), [1, 2, 3, 4, 5], 0.2, 0.2),
-                    day((2026, 12, 15), [100, 0, 0, 0, 0], 20.0, 20.0),
+                    day((2026, 12, 15), [100, 0, 0, 0, 0], 0.0, 0.0),
                 ],
             ),
             (
                 "codex@devbox".into(),
-                vec![day((2026, 1, 1), [1000, 0, 0, 0, 0], 40.0, 40.0)],
+                vec![day((2026, 1, 1), [1000, 0, 0, 0, 0], 0.0, 0.0)],
             ),
             (
                 "antigravity".into(),
@@ -274,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn coverage_matches_export_when_sources_share_a_date_and_model() {
+    fn unpriced_source_stays_partial_when_sources_share_a_date_and_model() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
         let sources = HashMap::from([
             (
@@ -293,7 +274,7 @@ mod tests {
                 year: 2026,
                 tokens: 12,
                 cost_usd: Some(0.3),
-                partial: false,
+                partial: true,
             })
         );
     }

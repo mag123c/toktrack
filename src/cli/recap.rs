@@ -7,7 +7,7 @@ use chrono::{Datelike, Local, NaiveDate};
 use serde::Serialize;
 
 use crate::services::data_loader::LoadResult;
-use crate::services::recap::{has_unpriced_usage, is_local_source, model_tokens, token_total};
+use crate::services::recap::{day_has_unpriced_usage, is_local_source, model_tokens, token_total};
 use crate::services::{display_name, normalize_model_name, DataLoaderService, RemoteOptions};
 use crate::types::{Result, ToktrackError};
 
@@ -120,12 +120,7 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
             date: day.date,
             tokens,
         });
-        if has_unpriced_usage(
-            day.total_cost_usd,
-            day.models
-                .values()
-                .map(|model| (model_tokens(model), model.cost_usd)),
-        ) {
+        if day_has_unpriced_usage(day) {
             any_unpriced_usage = true;
         }
         for (key, usage) in &day.models {
@@ -145,10 +140,14 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
         .iter()
         .filter(|(id, _)| is_local_source(id))
         .filter_map(|(id, summaries)| {
-            let tokens = summaries
+            let mut tokens = 0_u64;
+            for day in summaries
                 .iter()
                 .filter(|day| day.date.year() == year && day.date <= end)
-                .fold(0_u64, |acc, day| acc.saturating_add(token_total(day)));
+            {
+                tokens = tokens.saturating_add(token_total(day));
+                any_unpriced_usage |= day_has_unpriced_usage(day);
+            }
             (tokens > 0).then(|| RecapTool {
                 id: id.clone(),
                 tokens,
@@ -280,6 +279,7 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::Aggregator;
     use crate::types::{DailySummary, ModelUsage, SourceUsage};
     use std::collections::HashMap;
 
@@ -527,5 +527,78 @@ mod tests {
         assert_eq!(json["cost_usd"], 0.4);
         assert_eq!(json["cost_coverage"], "unknown");
         assert!(!json.as_object().unwrap().contains_key("partial_cost"));
+    }
+
+    #[test]
+    fn recap_marks_unpriced_local_source_partial_after_same_model_merge() {
+        let unpriced = day((2025, 9, 1), 5, 0.0, "gpt-5");
+        let priced = day((2025, 9, 1), 7, 0.3, "gpt-5");
+        let remote = day((2025, 9, 1), 100, 0.0, "gpt-5");
+        let loaded = LoadResult {
+            summaries: Aggregator::merge_by_date(vec![unpriced.clone(), priced.clone()]),
+            source_usage: Vec::new(),
+            source_summaries: HashMap::from([
+                ("codex".into(), vec![unpriced]),
+                ("antigravity".into(), vec![priced]),
+                ("codex@devbox".into(), vec![remote]),
+            ]),
+            cache_warning: None,
+        };
+
+        let json = serde_json::to_value(build_data(
+            2025,
+            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+            &loaded,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            json["days"],
+            serde_json::json!([{"date":"2025-09-01","tokens":12}])
+        );
+        assert_eq!(json["cost_usd"], 0.3);
+        assert_eq!(json["cost_coverage"], "partial");
+        assert_eq!(json["tools"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn recap_coverage_ignores_remote_outside_year_future_and_zero_token_days() {
+        let priced = day((2025, 12, 14), 7, 0.3, "gpt-5");
+        let last_year = day((2024, 12, 31), 5, 0.0, "gpt-5");
+        let future = day((2025, 12, 15), 5, 0.0, "gpt-5");
+        let zero = day((2025, 12, 13), 0, 0.0, "gpt-5");
+        let remote = day((2025, 12, 14), 5, 0.0, "gpt-5");
+        let loaded = LoadResult {
+            summaries: vec![
+                priced.clone(),
+                last_year.clone(),
+                future.clone(),
+                zero.clone(),
+            ],
+            source_usage: Vec::new(),
+            source_summaries: HashMap::from([
+                ("codex".into(), vec![priced, last_year, future, zero]),
+                ("codex@devbox".into(), vec![remote]),
+            ]),
+            cache_warning: None,
+        };
+
+        let json = serde_json::to_value(build_data(
+            2025,
+            NaiveDate::from_ymd_opt(2025, 12, 14).unwrap(),
+            &loaded,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            json["days"],
+            serde_json::json!([{"date":"2025-12-14","tokens":7}])
+        );
+        assert_eq!(json["cost_usd"], 0.3);
+        assert_eq!(json["cost_coverage"], "unknown");
+        assert_eq!(
+            json["tools"],
+            serde_json::json!([{"id":"codex","tokens":7}])
+        );
     }
 }

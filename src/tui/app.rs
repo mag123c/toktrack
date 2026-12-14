@@ -266,6 +266,7 @@ pub struct App {
     recap_prompt: RecapPrompt,
     recap_copy_status: CopyStatus,
     recap_copy_until: Option<Instant>,
+    recap_hide_notice_until: Option<Instant>,
     terminal_width: u16,
     terminal_height: u16,
     /// Remote options retained for the on-demand audit computation.
@@ -322,6 +323,7 @@ impl App {
             recap_prompt: RecapPrompt::default(),
             recap_copy_status: CopyStatus::Idle,
             recap_copy_until: None,
+            recap_hide_notice_until: None,
             terminal_width: 80,
             terminal_height: 24,
             remote_options: config.remote_options.clone(),
@@ -533,6 +535,7 @@ impl App {
         if let Some(year) = self.recap_summary(today).map(|recap| recap.year) {
             if self.recap_prompt.year != Some(year) {
                 self.recap_copy_status = CopyStatus::Idle;
+                self.recap_hide_notice_until = None;
             }
             self.recap_prompt.offer(year);
         }
@@ -546,7 +549,13 @@ impl App {
         match code {
             KeyCode::Esc if is_modal => self.recap_prompt.fold(),
             KeyCode::Char('v') if !is_modal => self.recap_prompt.reopen(),
-            KeyCode::Char('x') => self.recap_prompt.hide(year),
+            KeyCode::Char('x') => {
+                self.recap_hide_notice_until = if self.recap_prompt.hide(year) {
+                    None
+                } else {
+                    Some(Instant::now() + Duration::from_secs(3))
+                };
+            }
             KeyCode::Char('c') => {
                 self.recap_copy_status = if copy_command() {
                     CopyStatus::Copied
@@ -564,6 +573,38 @@ impl App {
         if self.recap_copy_until.is_some_and(|until| now >= until) {
             self.recap_copy_status = CopyStatus::Idle;
             self.recap_copy_until = None;
+        }
+        if self
+            .recap_hide_notice_until
+            .is_some_and(|until| now >= until)
+        {
+            self.recap_hide_notice_until = None;
+        }
+    }
+
+    fn render_recap_hide_notice(&self, area: Rect, buf: &mut Buffer, today: NaiveDate) {
+        if self.recap_hide_notice_until.is_none()
+            || self.update_status != UpdateStatus::Resolved
+            || self.quit_confirm.is_some()
+            || self.model_breakdown.is_some()
+            || self.show_help
+            || !self.recap_prompt.hidden
+            || self.recap_prompt.year != Some(today.year())
+            || self.recap_summary(today).is_none()
+            || !can_show_footer(area.width, area.height)
+        {
+            return;
+        }
+        let message = "Recap hidden for this session. Save failed.";
+        let width = message.len() as u16;
+        if area.width >= width {
+            let x = area.x + (area.width - width) / 2;
+            buf.set_string(
+                x,
+                area.bottom() - 2,
+                message,
+                Style::default().fg(self.theme.error()),
+            );
         }
     }
 
@@ -1414,6 +1455,7 @@ impl Widget for &App {
                         render_footer(area, buf, self.theme, recap, self.recap_copy_status);
                     }
                 }
+                self.render_recap_hide_notice(area, buf, Local::now().date_naive());
             }
             AppState::Error { message } => {
                 let y = area.y + area.height / 2;
@@ -2120,7 +2162,9 @@ mod tests {
 
     #[test]
     fn recap_waits_for_eligible_overview_and_terminal() {
+        let dir = tempfile::tempdir().unwrap();
         let mut app = make_recap_app();
+        app.attach_config(Some(dir.path().join("config.toml")));
         app.sync_recap_prompt(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
         assert!(!app.recap_prompt.shown);
         app.set_tab(Tab::Stats);
@@ -2177,7 +2221,9 @@ mod tests {
 
     #[test]
     fn recap_modal_blocks_dashboard_keys_until_closed() {
+        let dir = tempfile::tempdir().unwrap();
         let mut app = make_recap_app();
+        app.attach_config(Some(dir.path().join("config.toml")));
         app.sync_recap_prompt(december(14));
         app.handle_event_at(
             Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
@@ -2198,7 +2244,9 @@ mod tests {
 
     #[test]
     fn recap_modal_keeps_ctrl_c_quit_binding() {
+        let dir = tempfile::tempdir().unwrap();
         let mut app = make_recap_app();
+        app.attach_config(Some(dir.path().join("config.toml")));
         app.sync_recap_prompt(december(14));
         app.handle_event_at(
             Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
@@ -2215,6 +2263,43 @@ mod tests {
         app.sync_recap_prompt(december(14));
         assert!(!app.recap_prompt.shown);
         assert_eq!(app.recap_surface(december(14)), None);
+    }
+
+    #[test]
+    fn recap_without_state_path_uses_footer_without_auto_modal() {
+        let mut app = make_recap_app();
+        app.sync_recap_prompt(december(14));
+        assert_eq!(app.recap_surface(december(14)), Some(false));
+    }
+
+    #[test]
+    fn failed_hide_shows_short_notice_and_preserves_overview() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("not-a-directory");
+        std::fs::write(&parent, "keep").unwrap();
+        let mut app = make_recap_app();
+        app.attach_config(Some(parent.join("config.toml")));
+        app.sync_recap_prompt(december(14));
+        assert_eq!(app.recap_surface(december(14)), Some(false));
+
+        app.handle_event_at(
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            december(14),
+        );
+        assert!(app.recap_prompt.hidden);
+        assert_eq!(app.recap_surface(december(14)), None);
+        assert!(app.recap_hide_notice_until.is_some());
+        let area = Rect::new(0, 0, 52, 14);
+        let mut buf = Buffer::empty(area);
+        app.render_recap_hide_notice(area, &mut buf, december(14));
+        let row: String = (0..area.width)
+            .map(|x| buf[(x, area.bottom() - 2)].symbol())
+            .collect();
+        assert!(row.contains("Recap hidden for this session. Save failed."));
+        assert_eq!(std::fs::read_to_string(parent).unwrap(), "keep");
+
+        app.expire_recap_copy_status(Instant::now() + Duration::from_secs(4));
+        assert!(app.recap_hide_notice_until.is_none());
     }
 
     /// Date of the first row of the daily table in its current order.
