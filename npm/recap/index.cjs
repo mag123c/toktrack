@@ -150,6 +150,13 @@ async function main() {
     fs.chmodSync(stagedFile, 0o600);
     fs.linkSync(stagedFile, output);
     console.error(`Saved recap: ${output}`);
+    if (process.env.TOKTRACK_RECAP_SHARE === '1') {
+      try {
+        process.stdout.write(require('./share.cjs').createShareText(data));
+      } catch {
+        console.error('Share text unavailable.');
+      }
+    }
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }

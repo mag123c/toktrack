@@ -95,7 +95,7 @@ test('single-tool sparse recap shows truthful counts, partial small cost, and no
   assert.match(activity, /1 of 1 day/);
   assert.doesNotMatch(activity, /almost every day/);
   const recap = inspect(scene, 449).copy;
-  assert.match(recap, /npx toktrack recap/);
+  assert.match(recap, /npx toktrack@latest recap/);
   assert.doesNotMatch(recap, /Top model/);
   assert.match(recap, /Est\. API cost \(partial\)/);
 });
@@ -202,12 +202,47 @@ test('captions and artwork never overlap across the full animation', () => {
   }
 });
 
-test('the longer recap command leaves a readable gap before the CTA hint', () => {
-  const scene = createScene(makeData(), art());
-  const { rows } = inspect(scene, 449);
-  const command = rows.find(row => row.s === 'npx toktrack recap');
-  const hint = rows.find(row => row.s === 'Try it locally');
-  assert(command.r + 35 < hint.x, `CTA gap: ${command.r} to ${hint.x}`);
+test('the final card asks for a top tool and shows the exact install command once', () => {
+  for (const hide_cost of [false, true]) {
+    const { rows, copy } = inspect(createScene(makeData({ hide_cost }), art()), 449);
+    const command = rows.filter(row => row.s === 'npx toktrack@latest recap');
+    const question = rows.find(row => row.s === "What's your #1?");
+    assert.equal(command.length, 1);
+    assert(question);
+    assert(question.b + 20 < command[0].top, `CTA spacing: ${JSON.stringify([question, command[0]])}`);
+    assert.equal((copy.match(/npx toktrack@latest recap/g) || []).length, 1);
+  }
+});
+
+test('hidden cost removes prices and their animation from every frame without empty sections', () => {
+  for (const cost_coverage of ['unknown', 'unavailable']) {
+    const scene = createScene(makeData({
+      hide_cost: true,
+      cost_usd: 103_148,
+      cost_coverage,
+      model: cost_coverage === 'unavailable' ? null : 'claude-opus-4-5',
+    }), art());
+    for (let number = 0; number < 450; number++) {
+      const { rows, sprites } = inspect(scene, number);
+      assert(!rows.some(row => /cost|\$|~\$|unavailable/i.test(row.s)), `Frame ${number}: ${rows.map(row => row.s).join(' ')}`);
+      const items = [...rows, ...sprites];
+      for (const [index, left] of items.entries()) {
+        assert(left.x >= 48 && left.r <= 1032 && left.top >= 80 && left.b <= 1750,
+          `Frame ${number}: ${JSON.stringify(left)}`);
+        for (const right of items.slice(index + 1)) {
+          const separate = left.r <= right.x || right.r <= left.x || left.b <= right.top || right.b <= left.top;
+          assert(separate, `Frame ${number}: ${JSON.stringify([left, right])}`);
+        }
+      }
+    }
+    const total = inspect(scene, 110).copy;
+    assert.match(total, /Active days/);
+    assert.match(total, /2 \/ 347/);
+    const recap = inspect(scene, 449).rows;
+    assert(recap.some(row => row.s === 'Longest streak'));
+    assert(recap.some(row => row.s === 'Active days'));
+    assert(recap.some(row => row.s === "What's your #1?"));
+  }
 });
 
 test('a 54-week calendar fits the activity and recap grids', () => {

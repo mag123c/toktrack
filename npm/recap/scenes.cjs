@@ -29,6 +29,7 @@ function createScene(data, art) {
   const canvas = createCanvas(W, H);
   const g = canvas.getContext('2d');
   const stats = derive(data);
+  const hideCost = data.hide_cost === true;
   const costAvailable = data.cost_usd != null && data.cost_coverage !== 'unavailable';
   const cost = costAvailable ? formatCost(data.cost_usd) : 'Unavailable';
   const coverage = costAvailable ? data.cost_coverage : 'unavailable';
@@ -124,7 +125,7 @@ function createScene(data, art) {
   function opening(time) {
     const visible = Math.min(command.length, Math.floor(time / 1.05 * (command.length + 1)));
     text(`# My ${data.year} AI coding recap`, 122, 790, 48, PALETTE.sub, 'left', false, 836, 'intro');
-    text('$', 122, 938, 82, PALETTE.green, 'left', true, 80, 'prompt');
+    text(hideCost ? '>' : '$', 122, 938, 82, PALETTE.green, 'left', true, 80, 'prompt');
     const width = text(command.slice(0, visible), 235, 938, 82, PALETTE.fg, 'left', true, 735, 'prompt', command);
     if (time < 1.12) box(239 + width, 892, 36, 88, PALETTE.cyan);
     if (time >= 1.12) box(122, 1050, 33, 64, PALETTE.cyan);
@@ -224,8 +225,13 @@ function createScene(data, art) {
     });
     group(ease((elapsed - 1.32) / 0.28), () => {
       box(69, 1355, 942, 2, PALETTE.line);
-      center(costLabel, 1452, 51, PALETTE.sub, false);
-      estimate(elapsed);
+      if (hideCost) {
+        center('Active days', 1452, 51, PALETTE.sub, false);
+        center(`${stats.active} / ${stats.dayCount}`, 1606, 119, PALETTE.cyan);
+      } else {
+        center(costLabel, 1452, 51, PALETTE.sub, false);
+        estimate(elapsed);
+      }
     });
   }
 
@@ -297,29 +303,29 @@ function createScene(data, art) {
     center(`${stats.total === 1 ? 'token' : 'tokens'} including cache`, 895, 48, PALETTE.yellow, false);
     group(ease((elapsed - 0.45) / 0.23), () => heatmap(975, stats.dayCount, 0, stats.weeks, 15.8, true));
     const rows = [
-      [recapCostLabel, cost],
+      ...(!hideCost ? [[recapCostLabel, cost]] : []),
       ['Top CLI', stats.tools[0].name],
       ...(model ? [['Top model', model]] : []),
       ['Active days', `${stats.active} / ${stats.dayCount}`],
       ['Longest streak', `${stats.streak.length} ${stats.streak.length === 1 ? 'day' : 'days'}`],
     ];
     rows.forEach(([label, value], index) => {
-      const y = 1218 + index * 69;
+      const y = hideCost ? 1218 + index * (267 / (rows.length - 1)) : 1218 + index * 69;
       group(ease((elapsed - 0.53 - index * 0.107) / 0.21), () => {
         text(label, 72, y, 44, PALETTE.sub, 'left', false, 480);
-        text(value, 1008, y, 46, index === 0 && costAvailable ? PALETTE.violet : PALETTE.fg, 'right', true, 440);
+        text(value, 1008, y, 46, !hideCost && index === 0 && costAvailable ? PALETTE.violet : PALETTE.fg, 'right', true, 440);
       });
     });
     group(ease((elapsed - 1.29) / 0.21), () => {
-      box(69, 1570, 942, 2, PALETTE.line);
-      text('$', 72, 1653, 57, PALETTE.green, 'left', true);
-      const width = text(command, 142, 1653, 56, PALETTE.cyan, 'left', true, 540, 'cta');
+      box(69, 1555, 942, 2, PALETTE.line);
+      text("What's your #1?", 72, 1620, 48, PALETTE.fg, 'left', true, 936, 'cta');
+      text('>', 72, 1705, 55, PALETTE.green, 'left', true, 54, 'prompt');
+      const width = text('npx toktrack@latest recap', 142, 1705, 55, PALETTE.cyan, 'left', true, 830, 'cta');
       if (Math.cos(8 * (elapsed - 1.65)) > 0) {
         const left = 152 + width;
-        box(left, 1627, 24, 52, PALETTE.fg);
-        sprites.push({ type: 'cursor', x: left, r: left + 24, top: 1627, b: 1679 });
+        box(left, 1679, 24, 52, PALETTE.fg);
+        sprites.push({ type: 'cursor', x: left, r: left + 24, top: 1679, b: 1731 });
       }
-      text('Try it locally', 1007, 1653, 40, PALETTE.sub, 'right', false, 255, 'cta');
     });
   }
 
