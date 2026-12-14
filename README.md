@@ -20,24 +20,39 @@ Track usage across **all your AI coding CLIs** — Claude Code, GitHub Copilot C
 
 ## Your year in AI coding
 
+<p align="center">
+  <a href="https://github.com/user-attachments/assets/19fb3540-29fc-4cfa-bd5c-dd10eb80c020">
+    <picture>
+      <source media="(max-width: 600px)" srcset="assets/recap-mobile.gif">
+      <img src="assets/recap-preview.gif" alt="Watch a toktrack recap showing 178.69B tokens including cache, Claude Code in first place and 342 active days">
+    </picture>
+  </a>
+</p>
+
+[Watch the full 15-second video with sound](https://github.com/user-attachments/assets/19fb3540-29fc-4cfa-bd5c-dd10eb80c020)
+
+**Make your own recap** from your local AI coding history. Nothing is uploaded.
+
 ```bash
-npx toktrack recap
+npx toktrack@latest recap
 ```
 
-Save a 15-second vertical video to `toktrack-<year>-recap.mp4` in the current directory. It shows tokens including cache, estimated API cost, your top tools and your activity calendar. Costs reflect available pricing and may differ from your bill.
+The video includes an estimated API cost, which may differ from your bill. Add `--hide-cost` to leave it out of both the video and the draft post.
 
-After saving the video, toktrack shows a draft post based on your usage in the terminal. Press `[c]` to copy the post, `[f]` to show the file, `[p]` to preview the video or `[q]` to quit. Nothing is posted automatically.
+<details>
+<summary>Export options, keyboard shortcuts and privacy</summary>
 
-- Run `npx toktrack recap --hide-cost` to leave cost out of both the video and the post.
-- Add `--no-share` to exit after saving. The menu is skipped in CI and when input or output is redirected.
+toktrack saves a vertical video as `toktrack-<year>-recap.mp4` in the current directory. It preserves existing files. After export, use `[c]` to copy the draft post, `[f]` to show the file, `[p]` to preview the video or `[q]` to quit. Nothing is posted automatically.
 
-In December, Overview opens a recap preview once if you have local usage this year. Press `c` to copy `npx toktrack@latest recap`, then run it in your shell to save the video. Press `Esc` to collapse the preview to the footer, `v` to reopen it, or `x` to hide both for the rest of the year.
+- **Choose a year and filename** with `npx toktrack@latest recap --year 2025 -o my-2025.mp4`.
+- **Skip the menu** with `--no-share`. CI and redirected input or output skip it automatically.
+- **Inspect the data** with `toktrack recap --json` from any installation. Video export uses the npm command above.
 
-- Use the `@latest` command if your installation predates video export.
-- Use `npx toktrack recap --year 2025 -o my-2025.mp4` for a previous year. Existing files are preserved.
-- The first export uses npm to install the pinned renderer and FFmpeg in `~/.toktrack/recap/` (Node.js 18+). Later exports reuse them.
-- Rendering happens locally. The recap excludes SSH sources, prompts and project paths. It can only include history still available in local logs or the toktrack cache.
-- For the underlying data, run `toktrack recap --json` with any installation. For video, use the npm command above.
+The first export requires Node.js 18 or later. npm installs the renderer and FFmpeg in `~/.toktrack/recap/` for reuse. Only history available in local logs and the toktrack cache is included. SSH sources, prompts and project paths stay out of the video and post.
+
+In December, Overview shows a preview once if you have local usage this year. Press `[c]` to copy the export command, `Esc` to collapse the preview, `[v]` to reopen it or `[x]` to hide it and the footer for the rest of the year.
+
+</details>
 
 ## Why toktrack?
 
