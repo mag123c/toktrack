@@ -7,8 +7,9 @@ use chrono::{Datelike, Local, NaiveDate};
 use serde::Serialize;
 
 use crate::services::data_loader::LoadResult;
+use crate::services::recap::{has_unpriced_usage, is_local_source, model_tokens, token_total};
 use crate::services::{display_name, normalize_model_name, DataLoaderService, RemoteOptions};
-use crate::types::{DailySummary, ModelUsage, Result, ToktrackError};
+use crate::types::{Result, ToktrackError};
 
 #[derive(Debug, Serialize)]
 struct RecapDay {
@@ -40,24 +41,6 @@ struct RecapData {
     model: Option<String>,
     cost_usd: Option<f64>,
     cost_coverage: CostCoverage,
-}
-
-fn token_total(summary: &DailySummary) -> u64 {
-    summary
-        .total_input_tokens
-        .saturating_add(summary.total_output_tokens)
-        .saturating_add(summary.total_cache_read_tokens)
-        .saturating_add(summary.total_cache_creation_tokens)
-        .saturating_add(summary.total_reasoning_tokens)
-}
-
-fn model_tokens(model: &ModelUsage) -> u64 {
-    model
-        .input_tokens
-        .saturating_add(model.output_tokens)
-        .saturating_add(model.cache_read_tokens)
-        .saturating_add(model.cache_creation_tokens)
-        .saturating_add(model.reasoning_tokens)
 }
 
 fn safe_model_name(key: &str) -> Option<String> {
@@ -122,7 +105,7 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
     let mut days = Vec::new();
     let mut models: HashMap<String, u64> = HashMap::new();
     let mut cost = 0.0;
-    let mut has_unpriced_usage = false;
+    let mut any_unpriced_usage = false;
     for day in loaded
         .summaries
         .iter()
@@ -137,8 +120,13 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
             date: day.date,
             tokens,
         });
-        if day.total_cost_usd == 0.0 {
-            has_unpriced_usage = true;
+        if has_unpriced_usage(
+            day.total_cost_usd,
+            day.models
+                .values()
+                .map(|model| (model_tokens(model), model.cost_usd)),
+        ) {
+            any_unpriced_usage = true;
         }
         for (key, usage) in &day.models {
             let tokens = model_tokens(usage);
@@ -148,9 +136,6 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
             let model = normalize_model_name(key.split("::").next().unwrap_or(key));
             let current = models.entry(model).or_default();
             *current = current.saturating_add(tokens);
-            if usage.cost_usd == 0.0 {
-                has_unpriced_usage = true;
-            }
         }
     }
     days.sort_by_key(|day| day.date);
@@ -158,21 +143,7 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
     let mut tools: Vec<RecapTool> = loaded
         .source_summaries
         .iter()
-        .filter(|(id, _)| {
-            matches!(
-                id.as_str(),
-                "claude-code"
-                    | "copilot"
-                    | "codex"
-                    | "gemini"
-                    | "qwen"
-                    | "opencode"
-                    | "pi-agent"
-                    | "antigravity"
-                    | "grok"
-                    | "cline"
-            )
-        })
+        .filter(|(id, _)| is_local_source(id))
         .filter_map(|(id, summaries)| {
             let tokens = summaries
                 .iter()
@@ -192,7 +163,7 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
         .and_then(|(name, _)| safe_model_name(&name));
 
     let cost_usd = (cost > 0.0).then_some(cost);
-    let cost_coverage = match (cost_usd.is_some(), has_unpriced_usage) {
+    let cost_coverage = match (cost_usd.is_some(), any_unpriced_usage) {
         (false, _) => CostCoverage::Unavailable,
         (true, true) => CostCoverage::Partial,
         (true, false) => CostCoverage::Unknown,

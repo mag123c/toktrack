@@ -1,6 +1,7 @@
 //! TUI module for interactive terminal interface
 
 mod app;
+mod recap;
 pub mod theme;
 pub mod widgets;
 
