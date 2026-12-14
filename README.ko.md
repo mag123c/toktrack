@@ -25,15 +25,20 @@
   </a>
 </p>
 
-[소리와 함께 15초 영상 전체 보기](https://github.com/user-attachments/assets/19fb3540-29fc-4cfa-bd5c-dd10eb80c020)
-
-이 컴퓨터에 남은 AI 코딩 기록으로 **내 리캡을 만들어 보세요.** 기록은 외부로 전송하지 않습니다.
+이 컴퓨터에 남은 AI 코딩 기록으로 **내 15초 리캡 영상을 만들어 보세요.** 기록은 외부로 전송하지 않습니다.
 
 ```bash
 npx toktrack@latest recap
 ```
 
 영상의 API 비용 추정치는 실제 청구액과 다를 수 있습니다. 명령어에 `--hide-cost`를 추가하면 영상과 게시글 초안에서 비용을 모두 뺍니다.
+
+<details>
+<summary>전체 영상 재생 (15초, 소리 포함)</summary>
+
+[소리와 함께 15초 영상 전체 보기](https://github.com/user-attachments/assets/19fb3540-29fc-4cfa-bd5c-dd10eb80c020)
+
+</details>
 
 <details>
 <summary>저장 옵션, 단축키와 포함되는 데이터</summary>

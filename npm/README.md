@@ -21,15 +21,20 @@ Ultra-fast token & cost tracker for Claude Code, GitHub Copilot CLI, Codex CLI, 
   </a>
 </p>
 
-[Watch the full 15-second video with sound](https://github.com/user-attachments/assets/19fb3540-29fc-4cfa-bd5c-dd10eb80c020)
-
-**Make your own recap** from your local AI coding history. Nothing is uploaded.
+**Make your own 15-second video** from your local AI coding history. Nothing is uploaded.
 
 ```bash
 npx toktrack@latest recap
 ```
 
 The video includes an estimated API cost, which may differ from your bill. Add `--hide-cost` to leave it out of both the video and the draft post.
+
+<details>
+<summary>Full recap (15 seconds, with sound)</summary>
+
+[Watch the full 15-second video with sound](https://github.com/user-attachments/assets/19fb3540-29fc-4cfa-bd5c-dd10eb80c020)
+
+</details>
 
 <details>
 <summary>Export options, keyboard shortcuts and privacy</summary>
