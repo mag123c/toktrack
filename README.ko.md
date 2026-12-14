@@ -14,6 +14,20 @@
 
 ![toktrack overview](assets/demo.gif)
 
+## 연간 리캡 영상
+
+```bash
+npx toktrack recap
+```
+
+현재 폴더에 15초 세로 영상 `toktrack-<연도>-recap.mp4`를 저장합니다. 캐시를 포함한 토큰 수, API 비용 추정치, 자주 쓴 도구와 활동 달력을 보여 줍니다. 비용은 확인 가능한 요금으로 계산해 실제 청구액과 다를 수 있습니다. 공유 전에 영상을 확인하세요.
+
+- 예전 설치본에서 명령을 인식하지 못하면 `npx toktrack@latest recap`을 실행하세요.
+- 이전 연도를 지정하려면 `npx toktrack recap --year 2025 -o my-2025.mp4`를 실행하세요. 기존 파일은 덮어쓰지 않습니다.
+- 처음 영상을 만들 때 npm이 렌더링 도구와 FFmpeg를 `~/.toktrack/recap/`에 설치합니다. Node.js 18 이상이 필요합니다.
+- 로컬 로그와 toktrack 캐시에 남은 기록으로 내 컴퓨터에서 영상을 만듭니다. SSH 원격 기록, 프롬프트와 프로젝트 경로는 포함하지 않습니다.
+- 집계 데이터는 모든 설치 방식에서 `toktrack recap --json`으로 확인할 수 있습니다. 영상은 위의 npm 명령으로 만드세요.
+
 ## 왜 toktrack인가?
 
 | 문제 | 해결책 |

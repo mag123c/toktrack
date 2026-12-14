@@ -6,7 +6,8 @@
     "toktrack": "./bin/run.js"
   },
   "files": [
-    "bin/"
+    "bin/",
+    "recap/"
   ],
   "homepage": "https://github.com/mag123c/toktrack#readme",
   "repository": {

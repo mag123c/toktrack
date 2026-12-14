@@ -46,9 +46,15 @@ if (!binaryName) {
 }
 
 const binary = path.join(__dirname, binaryName);
+const args = process.argv.slice(2);
+const env = { ...process.env };
+if (args.includes('recap')) {
+  env.TOKTRACK_RECAP_NODE = process.execPath;
+  env.TOKTRACK_RECAP_SCRIPT = path.join(__dirname, '..', 'recap', 'index.cjs');
+}
 
 try {
-  execFileSync(binary, process.argv.slice(2), { stdio: 'inherit' });
+  execFileSync(binary, args, { stdio: 'inherit', env });
 } catch (e) {
   if (e.status) process.exit(e.status);
   throw e;
