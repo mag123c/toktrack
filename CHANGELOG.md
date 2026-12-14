@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.22.0](https://github.com/mag123c/toktrack/compare/v2.21.0...v2.22.0) (2026-12-14)
+
+
+### Features
+
+* **tui:** add a December recap preview to Overview ([#307](https://github.com/mag123c/toktrack/issues/307)) ([443f04f](https://github.com/mag123c/toktrack/commit/443f04ffaa35add54af620786bfdd3251172b9cd))
+
 ## [2.21.0](https://github.com/mag123c/toktrack/compare/v2.20.0...v2.21.0) (2026-12-14)
 
 
