@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.23.0](https://github.com/mag123c/toktrack/compare/v2.22.0...v2.23.0) (2026-12-14)
+
+
+### Features
+
+* **cli:** offer a shareable post after recap video export ([#309](https://github.com/mag123c/toktrack/issues/309)) ([a86af78](https://github.com/mag123c/toktrack/commit/a86af78d6dbb3a4d859e1cdbe61d28efb4e04283))
+
 ## [2.22.0](https://github.com/mag123c/toktrack/compare/v2.21.0...v2.22.0) (2026-12-14)
 
 
