@@ -22,6 +22,8 @@ function fixture(t) {
   const recap = path.join(dir, 'recap');
   fs.mkdirSync(recap);
   fs.copyFileSync(entry, path.join(recap, 'index.cjs'));
+  fs.copyFileSync(path.join(path.dirname(entry), 'share.cjs'), path.join(recap, 'share.cjs'));
+  fs.copyFileSync(path.join(path.dirname(entry), 'metrics.cjs'), path.join(recap, 'metrics.cjs'));
   const ffmpeg = path.join(dir, 'fake-ffmpeg');
   fs.writeFileSync(ffmpeg, `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -80,6 +82,43 @@ test('exports 450 frames to a path with spaces and keeps the audio stream', t =>
   assert.ok(args.includes('yuv420p'));
   assert.ok(args.includes('30'));
   assert.deepEqual(fs.readdirSync(f.dir).filter(name => name.startsWith('.toktrack-recap-')), []);
+  assert.equal(result.stdout, '');
+});
+
+test('private share mode emits only the finished post after saving the MP4', t => {
+  if (process.platform === 'win32') return t.skip('Executable fixture uses a POSIX shebang');
+  const f = fixture(t);
+  const output = path.join(f.dir, 'share.mp4');
+  const result = run(f, output, sample, { TOKTRACK_RECAP_SHARE: '1' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /npx toktrack@latest recap/);
+  assert.match(result.stdout, /123 AI coding tokens/);
+  assert.match(result.stdout, /\nnpx toktrack@latest recap$/);
+  assert.equal(result.stdout.endsWith('\n'), false);
+  assert.equal(result.stdout.includes(output), false);
+  assert.match(result.stderr, /Saved recap:/);
+  assert.ok(fs.existsSync(output));
+});
+
+test('share generation failure leaves the saved MP4 successful and stdout empty', t => {
+  if (process.platform === 'win32') return t.skip('Executable fixture uses a POSIX shebang');
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.recap, 'metrics.cjs'), "throw new Error('intentional share failure');\n");
+  const output = path.join(f.dir, 'share-failure.mp4');
+  const result = run(f, output, sample, { TOKTRACK_RECAP_SHARE: '1' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /Saved recap:/);
+  assert.ok(fs.existsSync(output));
+});
+
+test('share mode is disabled unless its environment value is exactly one', t => {
+  if (process.platform === 'win32') return t.skip('Executable fixture uses a POSIX shebang');
+  const f = fixture(t);
+  const output = path.join(f.dir, 'no-share.mp4');
+  const result = run(f, output, sample, { TOKTRACK_RECAP_SHARE: 'true' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
 });
 
 test('refuses existing output and symlink before loading the runtime', t => {
@@ -149,9 +188,10 @@ test('removes staged output when FFmpeg exits early', t => {
   if (process.platform === 'win32') return t.skip('Executable fixture uses a POSIX shebang');
   const f = fixture(t);
   const output = path.join(f.dir, 'failed.mp4');
-  const result = run(f, output, sample, { RECAP_FAIL: 'early' });
+  const result = run(f, output, sample, { RECAP_FAIL: 'early', TOKTRACK_RECAP_SHARE: '1' });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /encoder failure|FFmpeg/i);
+  assert.equal(result.stdout, '');
   assert.equal(fs.existsSync(output), false);
   assert.deepEqual(fs.readdirSync(f.dir).filter(name => name.startsWith('.toktrack-recap-')), []);
 });

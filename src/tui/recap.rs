@@ -130,6 +130,10 @@ fn regular_file_or_missing(path: &Path) -> bool {
 }
 
 pub(super) fn copy_command() -> bool {
+    copy_text(COMMAND)
+}
+
+pub(crate) fn copy_text(content: &str) -> bool {
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
     #[cfg(target_os = "windows")]
@@ -154,7 +158,7 @@ pub(super) fn copy_command() -> bool {
         let written = child
             .stdin
             .take()
-            .is_some_and(|mut stdin| stdin.write_all(COMMAND.as_bytes()).is_ok());
+            .is_some_and(|mut stdin| stdin.write_all(content.as_bytes()).is_ok());
         if !written {
             let _ = child.kill();
             let _ = child.wait();

@@ -16,7 +16,12 @@ Ultra-fast token & cost tracker for Claude Code, GitHub Copilot CLI, Codex CLI, 
 npx toktrack recap
 ```
 
-Save a 15-second vertical video to `toktrack-<year>-recap.mp4` in the current directory. It shows tokens including cache, estimated API cost, your top tools and your activity calendar. Costs reflect available pricing and may differ from your bill. Review the video before sharing.
+Save a 15-second vertical video to `toktrack-<year>-recap.mp4` in the current directory. It shows tokens including cache, estimated API cost, your top tools and your activity calendar. Costs reflect available pricing and may differ from your bill.
+
+After saving the video, toktrack shows a draft post based on your usage in the terminal. Press `[c]` to copy the post, `[f]` to show the file, `[p]` to preview the video or `[q]` to quit. Nothing is posted automatically.
+
+- Run `npx toktrack recap --hide-cost` to leave cost out of both the video and the post.
+- Add `--no-share` to exit after saving. The menu is skipped in CI and when input or output is redirected.
 
 In December, Overview opens a recap preview once if you have local usage this year. Press `c` to copy `npx toktrack@latest recap`, then run it in your shell to save the video. Press `Esc` to collapse the preview to the footer, `v` to reopen it, or `x` to hide both for the rest of the year.
 

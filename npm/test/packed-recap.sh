@@ -25,10 +25,23 @@ cat > "$HOME/.claude/projects/example/session.jsonl" <<'JSON'
 JSON
 run=(npx --no-install toktrack)
 "${run[@]}" recap --year 2024 --json > recap.json
-node -e "const a = require('node:assert/strict'); const data = require('./recap.json'); a.deepEqual(data.tools,[{id:'claude-code',tokens:100}]); a(!JSON.stringify(data).includes('private-'));"
+node <<'JS'
+const assert = require('node:assert/strict');
+const data = require('./recap.json');
+assert.deepEqual(data.tools, [{ id: 'claude-code', tokens: 100 }]);
+assert(!JSON.stringify(data).includes('private-'));
+// The share module loads lazily and would otherwise go untested on non-interactive CI.
+const { createShareText } = require('./node_modules/toktrack/recap/share.cjs');
+const post = createShareText(data);
+assert.match(post, /Claude Code 100%/);
+assert.match(post, /npx toktrack@latest recap/);
+JS
 test ! -d "$HOME/.toktrack/recap"
+if "${run[@]}" recap --year 2024 --json --hide-cost; then echo "Unexpected cost-bearing JSON"; exit 1; fi
 out='my recap.mp4'
-"${run[@]}" recap --year 2024 -o "$out"
+# Even an inherited renderer flag must not leak share text into a pipeline.
+TOKTRACK_RECAP_SHARE=1 "${run[@]}" recap --year 2024 --hide-cost -o "$out" > recap.stdout
+test ! -s recap.stdout
 test -s "$out"
 ffmpeg=$(find "$HOME/.toktrack/recap" -type f -name "ffmpeg$ext" -print -quit)
 # Detect short output even if both streams are present. Allow a single AAC frame of padding.

@@ -115,6 +115,14 @@ enum Commands {
         /// Output aggregate-only JSON instead of rendering
         #[arg(long, conflicts_with = "output")]
         json: bool,
+
+        /// Skip the interactive share menu after saving an MP4
+        #[arg(long)]
+        no_share: bool,
+
+        /// Leave estimated cost out of the MP4 and share post
+        #[arg(long, conflicts_with = "json")]
+        hide_cost: bool,
     },
 
     /// Manage configured SSH remote sources
@@ -238,9 +246,20 @@ impl Cli {
                 svg,
             }) => Ok(run_report(week, month, days, svg, &remote_options)?),
             Some(Commands::Audit { json }) => Ok(run_audit(json, &remote_options)?),
-            Some(Commands::Recap { year, output, json }) => {
-                Ok(recap::run(year, output, json, &remote_options)?)
-            }
+            Some(Commands::Recap {
+                year,
+                output,
+                json,
+                no_share,
+                hide_cost,
+            }) => Ok(recap::run(
+                year,
+                output,
+                json,
+                no_share,
+                hide_cost,
+                &remote_options,
+            )?),
             Some(Commands::Remote { command }) => Ok(run_remote_config(command)?),
         }
     }
@@ -468,6 +487,10 @@ mod tests {
     fn recap_accepts_year_output_and_json_options() {
         assert!(Cli::try_parse_from(["toktrack", "recap", "--year", "2025", "--json",]).is_ok());
         assert!(Cli::try_parse_from(["toktrack", "recap", "-o", "movie.mp4"]).is_ok());
+        assert!(Cli::try_parse_from(["toktrack", "recap", "--no-share"]).is_ok());
+        assert!(Cli::try_parse_from(["toktrack", "recap", "--hide-cost"]).is_ok());
+        assert!(Cli::try_parse_from(["toktrack", "recap", "--json", "--no-share"]).is_ok());
+        assert!(Cli::try_parse_from(["toktrack", "recap", "--json", "--hide-cost"]).is_err());
     }
 
     #[test]

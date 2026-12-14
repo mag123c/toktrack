@@ -1,9 +1,12 @@
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use serde::Serialize;
 
 use crate::services::data_loader::LoadResult;
@@ -41,6 +44,8 @@ struct RecapData {
     model: Option<String>,
     cost_usd: Option<f64>,
     cost_coverage: CostCoverage,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hide_cost: bool,
 }
 
 fn safe_model_name(key: &str) -> Option<String> {
@@ -176,6 +181,15 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
         model,
         cost_usd,
         cost_coverage,
+        hide_cost: false,
+    }
+}
+
+impl RecapData {
+    fn hide_cost(&mut self) {
+        self.hide_cost = true;
+        self.cost_usd = None;
+        self.cost_coverage = CostCoverage::Unavailable;
     }
 }
 
@@ -192,7 +206,7 @@ fn year_end(year: Option<i32>, today: NaiveDate) -> Result<(i32, NaiveDate)> {
     Ok((year, if year == today.year() { today } else { last }))
 }
 
-fn render(data: &RecapData, output: &Path) -> Result<()> {
+fn render(data: &RecapData, output: &Path, share: bool) -> Result<Option<String>> {
     let node = std::env::var_os("TOKTRACK_RECAP_NODE");
     let script = std::env::var_os("TOKTRACK_RECAP_SCRIPT");
     let (Some(node), Some(script)) = (node, script) else {
@@ -207,13 +221,22 @@ fn render(data: &RecapData, output: &Path) -> Result<()> {
             "Invalid npm recap renderer bridge; run: npx toktrack recap".into(),
         ));
     }
-    let mut child = Command::new(&node)
+    let mut command = Command::new(&node);
+    command
         .arg(&script)
         .arg(output)
         .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+        .stderr(Stdio::inherit());
+    if share {
+        command
+            .env("TOKTRACK_RECAP_SHARE", "1")
+            .stdout(Stdio::piped());
+    } else {
+        command
+            .env_remove("TOKTRACK_RECAP_SHARE")
+            .stdout(Stdio::inherit());
+    }
+    let mut child = command.spawn()?;
     let write_result = (|| -> Result<()> {
         let mut stdin = child.stdin.take().ok_or_else(|| {
             ToktrackError::Io(std::io::Error::new(
@@ -226,20 +249,204 @@ fn render(data: &RecapData, output: &Path) -> Result<()> {
         stdin.flush()?;
         Ok(())
     })();
-    let status = child.wait()?;
+    let rendered = if share {
+        let output = child.wait_with_output()?;
+        (output.status, Some(output.stdout))
+    } else {
+        (child.wait()?, None)
+    };
     write_result?;
-    if !status.success() {
+    if !rendered.0.success() {
         return Err(ToktrackError::Config(format!(
-            "Recap renderer exited with status {status}"
+            "Recap renderer exited with status {}",
+            rendered.0
         )));
     }
-    Ok(())
+    Ok(rendered.1.and_then(|bytes| validate_share_text(&bytes)))
+}
+
+fn can_share(no_share: bool) -> bool {
+    !no_share
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+        && std::env::var_os("CI").is_none()
+        && !std::env::var("TERM").is_ok_and(|term| term.eq_ignore_ascii_case("dumb"))
+}
+
+fn validate_share_text(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > 8192 {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.trim().is_empty()
+        || text.ends_with('\n')
+        || text.chars().any(|c| c.is_control() && c != '\n')
+        || text
+            .chars()
+            .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShareAction {
+    Copy,
+    ShowFile,
+    Preview,
+    Quit,
+    Ignore,
+}
+
+fn share_action(key: KeyEvent) -> ShareAction {
+    if key.kind != KeyEventKind::Press {
+        return ShareAction::Ignore;
+    }
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc | KeyCode::Enter, _) => ShareAction::Quit,
+        (KeyCode::Char('c' | 'C'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+            ShareAction::Quit
+        }
+        (KeyCode::Char('c'), KeyModifiers::NONE) => ShareAction::Copy,
+        (KeyCode::Char('f'), KeyModifiers::NONE) => ShareAction::ShowFile,
+        (KeyCode::Char('p'), KeyModifiers::NONE) => ShareAction::Preview,
+        (KeyCode::Char('q'), KeyModifiers::NONE) => ShareAction::Quit,
+        _ => ShareAction::Ignore,
+    }
+}
+
+struct RawMode;
+
+impl RawMode {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+fn open_saved_file(path: &Path, reveal: bool) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    let command = {
+        let mut command = Command::new("open");
+        if reveal {
+            command.arg("-R");
+        }
+        command.arg(path);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let command = if reveal {
+        let mut command = Command::new("explorer.exe");
+        command.arg(format!("/select,{}", path.display()));
+        command
+    } else {
+        let mut command = Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler").arg(path);
+        command
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let command = {
+        let mut command = Command::new("xdg-open");
+        command.arg(if reveal {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        });
+        command
+    };
+    run_opener(command)
+}
+
+fn run_opener(mut command: Command) -> io::Result<bool> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(true),
+            Ok(Some(status)) => {
+                return Err(io::Error::other(format!(
+                    "opener exited with status {status}"
+                )))
+            }
+            Ok(None) if started.elapsed() < Duration::from_millis(300) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(false);
+            }
+            Err(error) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn open_feedback(reveal: bool, result: io::Result<bool>, path: &Path) -> String {
+    match (reveal, result) {
+        (true, Ok(true)) => "Opened file location.".to_string(),
+        (true, Ok(false)) => format!("Opening file location. Saved at {}", path.display()),
+        (true, Err(_)) => format!("Could not show file. Saved at {}", path.display()),
+        (false, Ok(true)) => "Opened preview.".to_string(),
+        (false, Ok(false)) => "Opening preview.".to_string(),
+        (false, Err(_)) => "Could not open preview. Press [f] to find the MP4.".to_string(),
+    }
+}
+
+fn show_share_menu(year: i32, post: &str, output: &Path) -> io::Result<()> {
+    let path = std::fs::canonicalize(output).unwrap_or_else(|_| output.to_path_buf());
+    println!("\n  {} RECAP · READY TO SHARE\n", year);
+    println!("{post}");
+    println!("\n  [c] Copy post   [f] Show file   [p] Preview   [q] Quit");
+    io::stdout().flush()?;
+    let _raw = RawMode::enter()?;
+    loop {
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        let result = match share_action(key) {
+            ShareAction::Quit => break,
+            ShareAction::Ignore => continue,
+            ShareAction::Copy => {
+                if crate::tui::recap::copy_text(post) {
+                    "Copied post.".to_string()
+                } else {
+                    "Could not copy post. Select the text above to copy it.".to_string()
+                }
+            }
+            ShareAction::ShowFile => open_feedback(true, open_saved_file(&path, true), &path),
+            ShareAction::Preview => open_feedback(false, open_saved_file(&path, false), &path),
+        };
+        print!("\r\n  {result}\r\n");
+        io::stdout().flush()?;
+    }
+    print!("\r\n");
+    io::stdout().flush()
 }
 
 pub(super) fn run(
     year: Option<i32>,
     output: Option<PathBuf>,
     json: bool,
+    no_share: bool,
+    hide_cost: bool,
     remote_options: &RemoteOptions,
 ) -> Result<()> {
     if !remote_options.remote_names.is_empty() || remote_options.all_remotes {
@@ -260,7 +467,10 @@ pub(super) fn run(
         }
         Err(error) => return Err(error),
     };
-    let data = build_data(year, end, &loaded);
+    let mut data = build_data(year, end, &loaded);
+    if hide_cost {
+        data.hide_cost();
+    }
     if json {
         println!(
             "{}",
@@ -271,7 +481,21 @@ pub(super) fn run(
         println!("No local usage found for {year}; no video created.");
     } else {
         let output = output.unwrap_or_else(|| PathBuf::from(format!("toktrack-{year}-recap.mp4")));
-        render(&data, &output)?;
+        let share = can_share(no_share);
+        let post = render(&data, &output, share)?;
+        if let Some(post) = post {
+            if let Err(error) = show_share_menu(year, &post, &output) {
+                eprintln!(
+                    "Share menu unavailable: {error}. Recap saved at {}",
+                    output.display()
+                );
+            }
+        } else if share {
+            eprintln!(
+                "Share post unavailable. Recap saved at {}",
+                output.display()
+            );
+        }
     }
     Ok(())
 }
@@ -453,7 +677,7 @@ mod tests {
             local_only: false,
         };
 
-        let error = run(Some(2025), None, true, &remote_options).unwrap_err();
+        let error = run(Some(2025), None, true, false, false, &remote_options).unwrap_err();
 
         assert!(error.to_string().contains("local data only"));
     }
@@ -600,5 +824,154 @@ mod tests {
             json["tools"],
             serde_json::json!([{"id":"codex","tokens":7}])
         );
+    }
+
+    #[test]
+    fn hide_cost_scrubs_renderer_input_without_changing_default_json() {
+        let priced = day((2025, 6, 1), 8, 1.25, "gpt-5");
+        let loaded = LoadResult {
+            summaries: vec![priced],
+            source_usage: Vec::new(),
+            source_summaries: HashMap::new(),
+            cache_warning: None,
+        };
+        let mut data = build_data(
+            2025,
+            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+            &loaded,
+        );
+        let default = serde_json::to_value(&data).unwrap();
+        assert_eq!(default["cost_usd"], 1.25);
+        assert!(default.get("hide_cost").is_none());
+
+        data.hide_cost();
+        let hidden = serde_json::to_value(&data).unwrap();
+        assert_eq!(hidden["hide_cost"], true);
+        assert!(hidden["cost_usd"].is_null());
+        assert_eq!(hidden["cost_coverage"], "unavailable");
+    }
+
+    #[test]
+    fn share_text_rejects_empty_invalid_or_terminal_control_output() {
+        assert_eq!(
+            validate_share_text(b"A short post\nWith two lines"),
+            Some("A short post\nWith two lines".into())
+        );
+        for invalid in [b"".as_slice(), b" \n ", b"hello\n", b"\x1b[31mred", b"\xff"] {
+            assert!(validate_share_text(invalid).is_none());
+        }
+        assert!(validate_share_text(&vec![b'x'; 8193]).is_none());
+    }
+
+    #[test]
+    fn share_keys_require_explicit_actions_and_exit_on_standard_keys() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        assert_eq!(
+            share_action(key(KeyCode::Char('c'), KeyModifiers::NONE)),
+            ShareAction::Copy
+        );
+        assert_eq!(
+            share_action(key(KeyCode::Char('f'), KeyModifiers::NONE)),
+            ShareAction::ShowFile
+        );
+        assert_eq!(
+            share_action(key(KeyCode::Char('p'), KeyModifiers::NONE)),
+            ShareAction::Preview
+        );
+        for code in [KeyCode::Char('q'), KeyCode::Esc, KeyCode::Enter] {
+            assert_eq!(
+                share_action(key(code, KeyModifiers::NONE)),
+                ShareAction::Quit
+            );
+        }
+        assert_eq!(
+            share_action(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            ShareAction::Quit
+        );
+        assert_eq!(
+            share_action(key(KeyCode::Char('x'), KeyModifiers::NONE)),
+            ShareAction::Ignore
+        );
+    }
+
+    #[test]
+    fn opener_fixture() {
+        if std::env::var_os("TOKTRACK_TEST_OPEN_FAIL").is_some() {
+            panic!("opener failed");
+        }
+        if let Some(marker) = std::env::var_os("TOKTRACK_TEST_OPEN_MARKER") {
+            std::thread::sleep(Duration::from_secs(1));
+            std::fs::write(marker, "viewer finished").unwrap();
+        }
+        if let Some(marker) = std::env::var_os("TOKTRACK_TEST_OPEN_STDIN_MARKER") {
+            use std::io::Read;
+            let mut input = Vec::new();
+            io::stdin().read_to_end(&mut input).unwrap();
+            std::fs::write(marker, if input.is_empty() { "eof" } else { "input" }).unwrap();
+        }
+    }
+
+    #[test]
+    fn opener_returns_while_viewer_runs_and_keeps_it_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("viewer-finished");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "cli::recap::tests::opener_fixture"])
+            .env("TOKTRACK_TEST_OPEN_MARKER", &marker);
+
+        let started = Instant::now();
+        assert!(!run_opener(command).unwrap());
+
+        assert!(started.elapsed() < Duration::from_millis(900));
+        while !marker.exists() && started.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "viewer finished");
+    }
+
+    #[test]
+    fn opener_detaches_terminal_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("stdin-result");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "cli::recap::tests::opener_fixture"])
+            .env("TOKTRACK_TEST_OPEN_STDIN_MARKER", &marker)
+            .stdin(Stdio::piped());
+
+        let started = Instant::now();
+        run_opener(command).unwrap();
+
+        while !marker.exists() && started.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "eof");
+    }
+
+    #[test]
+    fn opener_feedback_shows_one_path_only_for_file_location_fallback() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "cli::recap::tests::opener_fixture"])
+            .env("TOKTRACK_TEST_OPEN_FAIL", "1");
+        let result = run_opener(command);
+        let path = Path::new("/private/very/long/path/recap.mp4");
+
+        assert!(result.is_err());
+        assert_eq!(
+            open_feedback(false, result, path),
+            "Could not open preview. Press [f] to find the MP4."
+        );
+        assert_eq!(
+            open_feedback(true, Err(io::Error::other("failure")), path),
+            "Could not show file. Saved at /private/very/long/path/recap.mp4"
+        );
+        assert_eq!(open_feedback(false, Ok(false), path), "Opening preview.");
+        assert_eq!(
+            open_feedback(true, Ok(false), path),
+            "Opening file location. Saved at /private/very/long/path/recap.mp4"
+        );
+        assert_eq!(open_feedback(true, Ok(true), path), "Opened file location.");
     }
 }
