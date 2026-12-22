@@ -330,7 +330,7 @@ Custom pricing (including `web_search` / `web_fetch` per-request rates) can be s
 | CLI | Default Retention | Policy |
 |-----|-------------------|--------|
 | Claude Code | **30 days** | `cleanupPeriodDays` (default: 30) |
-| Gemini CLI | Unlimited | opt-in `sessionRetention` |
+| Gemini CLI | **30 days** | `sessionRetention` (default: 30d) |
 | Codex CLI | Unlimited | size-cap only (`max_bytes`) |
 
 ### toktrack Cache Structure
@@ -351,7 +351,7 @@ Custom pricing (including `web_search` / `web_fetch` per-request rates) can be s
 └── pricing.json                 # LiteLLM pricing (1h TTL)
 ```
 
-Past dates in each `*_daily.json` are **immutable** — once a day is summarized, the cached result is never modified. Only the current day is recomputed on each run. This means even if Claude Code deletes session files after 30 days, your cost history remains intact in the cache.
+Past dates in each `*_daily.json` are kept after the CLI deletes its session files. A normal run recomputes only the days since the previous run; an update that improves counting recomputes every day whose session files still exist. Claude Code and Gemini CLI delete session files after 30 days by default, so days that old are never replaced by a smaller recount and your cost history stays in the cache.
 
 ### See Exactly What's Preserved
 

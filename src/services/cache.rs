@@ -155,18 +155,23 @@ impl DailySummaryCacheService {
         cli: &str,
         entries: &[UsageEntry],
     ) -> Result<(Vec<DailySummary>, Option<CacheWarning>)> {
-        self.load_or_compute_with_staleness(cli, entries, false)
+        self.load_or_compute_with_staleness(cli, entries, false, None)
     }
 
     /// Like [`Self::load_or_compute`], but when `preserve_updated_at` is true
     /// (e.g. reading an out-of-date snapshot after a failed remote sync), keeps
     /// the previous `updated_at` watermark (or `0` if none existed) so files
     /// delivered later with older mtimes are not skipped by the warm path.
+    ///
+    /// `log_retention_days` is the age at which the source's tool starts deleting
+    /// logs. From that age on, a recomputed day holding fewer tokens than the
+    /// cached one was built from leftover logs, so the cached day is kept.
     pub fn load_or_compute_with_staleness(
         &self,
         cli: &str,
         entries: &[UsageEntry],
         preserve_updated_at: bool,
+        log_retention_days: Option<i64>,
     ) -> Result<(Vec<DailySummary>, Option<CacheWarning>)> {
         let today = Local::now().date_naive();
 
@@ -183,12 +188,24 @@ impl DailySummaryCacheService {
             .filter(|e| dates_to_compute.contains(&e.local_date()))
             .collect();
 
-        let new_summaries = if entries_to_compute.is_empty() {
+        let mut new_summaries = if entries_to_compute.is_empty() {
             Vec::new()
         } else {
             let owned: Vec<UsageEntry> = entries_to_compute.into_iter().cloned().collect();
             Aggregator::daily(&owned)
         };
+
+        if let Some(days) = log_retention_days {
+            let last_deletable = today - chrono::Duration::days(days);
+            let cached_tokens: HashMap<NaiveDate, u64> =
+                cached.iter().map(|s| (s.date, s.total_tokens())).collect();
+            new_summaries.retain(|s| {
+                s.date > last_deletable
+                    || cached_tokens
+                        .get(&s.date)
+                        .is_none_or(|&cached| s.total_tokens() >= cached)
+            });
+        }
 
         let new_dates: HashSet<NaiveDate> = new_summaries.iter().map(|s| s.date).collect();
         let mut result: Vec<DailySummary> = cached
@@ -1211,5 +1228,60 @@ mod tests {
         )
         .unwrap();
         assert!(!service.is_version_current("opencode"));
+    }
+
+    /// Cache one day holding `cached` input tokens, recompute it from an entry
+    /// holding `recomputed`, and return the day's resulting input tokens.
+    fn recompute_day(age_days: i64, retention: Option<i64>, cached: u64, recomputed: u64) -> u64 {
+        let (service, _temp) = create_test_service();
+        let date = Local::now().date_naive() - chrono::Duration::days(age_days);
+        let entry = |input| {
+            let mut e = make_entry(2024, 1, 1, Some("claude"), input, 1, None);
+            e.timestamp = Local
+                .from_local_datetime(&date.and_hms_opt(12, 0, 0).unwrap())
+                .unwrap()
+                .to_utc();
+            e
+        };
+        service.load_or_compute("s", &[entry(cached)]).unwrap();
+        let (result, _) = service
+            .load_or_compute_with_staleness("s", &[entry(recomputed)], false, retention)
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        result[0].total_input_tokens
+    }
+
+    #[test]
+    fn test_partly_deleted_day_keeps_fuller_cached_summary() {
+        // The day exactly at the limit can already have lost logs.
+        assert_eq!(recompute_day(30, Some(30), 1000, 10), 1000);
+        assert_eq!(recompute_day(45, Some(30), 1000, 10), 1000);
+    }
+
+    #[test]
+    fn test_sources_that_delete_old_logs_declare_it() {
+        use crate::parsers::ParserRegistry;
+        let registry = ParserRegistry::new();
+        let declared: Vec<(&str, i64)> = registry
+            .sources()
+            .iter()
+            .filter_map(|s| Some((s.id.as_str(), s.parser.log_retention_days()?)))
+            .collect();
+        assert_eq!(declared, [("claude-code", 30), ("gemini", 30)]);
+    }
+
+    #[test]
+    fn test_corrupt_token_counts_do_not_overflow_the_retention_check() {
+        assert_eq!(recompute_day(45, Some(30), u64::MAX, 10), u64::MAX);
+    }
+
+    #[test]
+    fn test_recompute_still_replaces_days_that_are_complete_or_fuller() {
+        // Logs still on disk: a fix may lower the day.
+        assert_eq!(recompute_day(29, Some(30), 1000, 10), 10);
+        // A fuller recompute wins at any age.
+        assert_eq!(recompute_day(45, Some(30), 10, 1000), 1000);
+        // Sources that never delete logs may lower any day.
+        assert_eq!(recompute_day(45, None, 1000, 10), 10);
     }
 }
