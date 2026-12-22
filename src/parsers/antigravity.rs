@@ -16,6 +16,7 @@
 //!
 //! The `ChatModelMetadata` (field 1) carries:
 //! - field 4  `usage` → `ModelUsageStats`
+//!     - 1 `model`                   (enum; the only model id on `steps` rows)
 //!     - 2 `input_tokens`            (non-cached input)
 //!     - 3 `output_tokens`          (= thinking + response; not used directly)
 //!     - 4 `cache_write_tokens`
@@ -33,6 +34,10 @@
 //! (`CortexStepMetadata`) field 1 is `created_at`. Step `last_step_index` is the
 //! fallback, then the DB mtime. Live DBs run in WAL mode, so "modified" means
 //! the later of `<db>` and `<db>-wal`.
+//!
+//! Context checkpoints are model calls too, but are recorded only in `steps`:
+//! rows with `step_type` 23 whose `metadata` field 9 is a `ModelUsageStats`.
+//! Other steps repeat the usage of their generation and are not read.
 //!
 //! The session's working directory (used as the project key) is stored once per
 //! DB in `trajectory_metadata_blob` (field 7, or field 1→1) as a `file://` URI.
@@ -172,6 +177,9 @@ mod proto {
 const CONVERSATION_PATTERN: &str = "antigravity*/conversations/*.db";
 const EXTRA_DIRS_ENV: &str = "ANTIGRAVITY_GEMINI_DIRS";
 
+/// `CORTEX_STEP_TYPE_CHECKPOINT`.
+const CHECKPOINT_STEP_TYPE: i64 = 23;
+
 /// Parser for Antigravity IDE/CLI/ACP usage data.
 pub struct AntigravityParser {
     /// Primary `~/.gemini` root (honors `GEMINI_CLI_HOME`). Conversation DBs
@@ -234,11 +242,12 @@ impl AntigravityParser {
         let fallback_ts = file_mtime(path);
         let mut steps = StepTimes::new(&conn);
 
-        read_gen_metadata(&conn)
-            .into_iter()
+        let generations = read_gen_metadata(&conn);
+        let mut entries: Vec<UsageEntry> = generations
+            .iter()
             .filter_map(|data| {
                 decode_entry(
-                    &data,
+                    data,
                     project.as_deref(),
                     trajectory_id.as_deref(),
                     |idx| steps.created_at(idx),
@@ -246,7 +255,25 @@ impl AntigravityParser {
                     self.source,
                 )
             })
-            .collect()
+            .collect();
+
+        // Appended after the generations, so `parse_and_dedup` drops a checkpoint
+        // that `gen_metadata` also records under the same response id.
+        entries.extend(read_checkpoints(&conn).iter().filter_map(|meta| {
+            let usage = proto::bytes(meta, 9)?;
+            let timestamp = proto::bytes(meta, 1)
+                .and_then(decode_proto_timestamp)
+                .unwrap_or(fallback_ts);
+            usage_entry(
+                usage,
+                proto::varint(usage, 1).and_then(|m| model_for_enum(&generations, m)),
+                || timestamp,
+                project.as_deref(),
+                trajectory_id.as_deref(),
+                self.source,
+            )
+        }));
+        entries
     }
 }
 
@@ -286,6 +313,57 @@ fn decode_entry(
     let cmm = proto::bytes(data, 1)?; // ChatModelMetadata
     let usage = proto::bytes(cmm, 4)?; // ModelUsageStats
 
+    // agy 1.5.12+ no longer writes `chat_start_metadata.created_at`. The
+    // generation's response is step `last_step_index + 1` (its input ends at
+    // `last_step_index`), so date it from that step's `created_at`. Failed or
+    // in-flight generations have no response step yet; their input step is at
+    // most a few seconds earlier (once a later parse sees the response step the
+    // date may shift, which only matters across midnight).
+    let timestamp = || {
+        decode_timestamp(cmm)
+            .or_else(|| {
+                let last = last_step_index(cmm)?;
+                last.checked_add(1)
+                    .and_then(&mut step_created_at)
+                    .or_else(|| step_created_at(last))
+            })
+            .unwrap_or(fallback_ts)
+    };
+    usage_entry(
+        usage,
+        response_model(cmm),
+        timestamp,
+        project,
+        trajectory_id,
+        source,
+    )
+}
+
+/// `ChatModelMetadata.response_model` (f19), if set.
+fn response_model(cmm: &[u8]) -> Option<&str> {
+    proto::string(cmm, 19).filter(|s| !s.is_empty())
+}
+
+/// Name of the model behind a `ModelUsageStats.model` enum value, taken from a
+/// generation in the same conversation that used it.
+fn model_for_enum(generations: &[Vec<u8>], model: u64) -> Option<&str> {
+    generations.iter().find_map(|data| {
+        let cmm = proto::bytes(data, 1)?;
+        let used = proto::varint(proto::bytes(cmm, 4)?, 1)?;
+        (used == model).then(|| response_model(cmm)).flatten()
+    })
+}
+
+/// Build the entry for one `ModelUsageStats`, or `None` if it carries no tokens.
+/// `timestamp` is only evaluated for calls that do.
+fn usage_entry(
+    usage: &[u8],
+    raw_model: Option<&str>,
+    timestamp: impl FnOnce() -> DateTime<Utc>,
+    project: Option<&str>,
+    trajectory_id: Option<&str>,
+    source: &'static str,
+) -> Option<UsageEntry> {
     let input_tokens = proto::varint(usage, 2).unwrap_or(0);
     let cache_creation_tokens = proto::varint(usage, 4).unwrap_or(0);
     let cache_read_tokens = proto::varint(usage, 5).unwrap_or(0);
@@ -310,23 +388,7 @@ fn decode_entry(
     }
 
     let message_id = proto::string(usage, 11).map(String::from);
-    let raw_model = proto::string(cmm, 19)
-        .map(String::from)
-        .filter(|s| !s.is_empty());
-    // agy 1.5.12+ no longer writes `chat_start_metadata.created_at`. The
-    // generation's response is step `last_step_index + 1` (its input ends at
-    // `last_step_index`), so date it from that step's `created_at`. Failed or
-    // in-flight generations have no response step yet; their input step is at
-    // most a few seconds earlier (once a later parse sees the response step the
-    // date may shift, which only matters across midnight).
-    let timestamp = decode_timestamp(cmm)
-        .or_else(|| {
-            let last = last_step_index(cmm)?;
-            last.checked_add(1)
-                .and_then(&mut step_created_at)
-                .or_else(|| step_created_at(last))
-        })
-        .unwrap_or(fallback_ts);
+    let timestamp = timestamp();
 
     // `gemini-default` (and a missing model) is Antigravity's placeholder for
     // whatever the default Gemini was at the time — not a fixed model id.
@@ -339,7 +401,7 @@ fn decode_entry(
         {
             Some(resolve_gemini_default(timestamp.timestamp()).to_string())
         }
-        Some(m) => Some(m),
+        Some(m) => Some(m.to_string()),
         None => Some(resolve_gemini_default(timestamp.timestamp()).to_string()),
     };
 
@@ -430,6 +492,18 @@ fn read_trajectory_id(conn: &Connection) -> Option<String> {
         |r| r.get(0),
     )
     .ok()
+}
+
+/// `steps.metadata` of every context checkpoint. Missing table or unreadable
+/// rows → skipped, as for the optional step timestamps.
+fn read_checkpoints(conn: &Connection) -> Vec<Vec<u8>> {
+    let Ok(mut stmt) = conn.prepare("SELECT metadata FROM steps WHERE step_type = ?1 ORDER BY idx")
+    else {
+        return Vec::new();
+    };
+    stmt.query_map([CHECKPOINT_STEP_TYPE], |r| r.get(0))
+        .map(|rows| rows.filter_map(std::result::Result::ok).collect())
+        .unwrap_or_default()
 }
 
 /// All `gen_metadata` blobs in insertion order. Missing table → empty.
@@ -1645,5 +1719,68 @@ mod tests {
             files.contains(&expected),
             "expected {expected:?} in {files:?}"
         );
+    }
+
+    #[test]
+    fn test_counts_checkpoint_steps_once() {
+        const MODEL: u64 = 1532;
+        let with_model = |input, id| {
+            let mut usage = model_usage_stats(input, 20, 5, 300, 0, id);
+            field_varint(&mut usage, 1, MODEL);
+            usage
+        };
+        let tmp = TempDir::new().unwrap();
+        let cmm = chat_model_metadata(
+            &with_model(100, "gen"),
+            &chat_start(1_795_000_000, 0),
+            "gemini-4-neon",
+        );
+        seed_db(
+            tmp.path(),
+            "antigravity-acp",
+            "t.db",
+            "file:///work/x",
+            "traj-1",
+            &[Row {
+                idx: 0,
+                data: gen_blob(&cmm, "uuid-0"),
+            }],
+        );
+        let db = conv_db(tmp.path(), "antigravity-acp", "t.db");
+        seed_steps(&db, &[]);
+        let conn = Connection::open(&db).unwrap();
+        // Ordinary steps repeat their generation's usage; only checkpoint steps
+        // (type 23) can hold a call that `gen_metadata` lacks.
+        for (idx, step_type, usage) in [
+            (1, 15, with_model(999, "ordinary")),
+            (2, 23, with_model(100, "gen")),
+            (3, 23, with_model(8_000, "checkpoint")),
+            // No model enum: counted under the default model.
+            (4, 23, model_usage_stats(50, 1, 0, 0, 0, "unnamed")),
+        ] {
+            let mut ts = Vec::new();
+            field_varint(&mut ts, 1, 1_795_000_100);
+            let mut meta = Vec::new();
+            field_bytes(&mut meta, 1, &ts);
+            field_bytes(&mut meta, 9, &usage);
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)",
+                params![idx, step_type, meta],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let entries = AntigravityParser::with_data_dir(tmp.path().to_path_buf())
+            .parse_all()
+            .unwrap();
+        let inputs: Vec<u64> = entries.iter().map(|e| e.input_tokens).collect();
+        assert_eq!(inputs, [100, 8_000, 50]);
+        let checkpoint = &entries[1];
+        assert_eq!(checkpoint.total_tokens(), 8_325);
+        assert_eq!(checkpoint.timestamp.timestamp(), 1_795_000_100);
+        // Steps store only a model enum; a generation with the same one names it.
+        assert_eq!(checkpoint.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(checkpoint.project.as_deref(), Some("/work/x"));
     }
 }
