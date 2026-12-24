@@ -721,6 +721,9 @@ impl PricingService {
         }
 
         let lower = normalized.to_lowercase();
+        // Table keys keep their dots (`gpt-5.5`), so match the name as written too.
+        // There a following digit rejects the match: `fable-5-20260101` is not `fable-5-2`.
+        let written = model.to_lowercase();
         // Ranked by (matched name length, shorter raw key) so the longest match
         // wins and, on a tie, the unprefixed key beats its `gemini/` twin.
         let mut best: Option<((usize, std::cmp::Reverse<usize>), &ModelPricing)> = None;
@@ -734,7 +737,11 @@ impl PricingService {
                 continue;
             }
             let rank = (name.len(), std::cmp::Reverse(key.len()));
-            if !name.is_empty() && lower.contains(name) && best.is_none_or(|(r, _)| rank > r) {
+            let found = lower.contains(name)
+                || written.match_indices(name).any(|(at, _)| {
+                    !written[at + name.len()..].starts_with(|c: char| c.is_ascii_digit())
+                });
+            if !name.is_empty() && found && best.is_none_or(|(r, _)| rank > r) {
                 best = Some((rank, pricing));
             }
         }
@@ -819,6 +826,38 @@ mod tests {
         let content = serde_json::to_string_pretty(&cache).unwrap();
         fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
         fs::write(cache_path, content).unwrap();
+    }
+
+    /// A service whose table has exactly these `(model, input rate)` rows.
+    fn service_with_rates(rows: &[(&str, f64)]) -> (PricingService, TempDir) {
+        let temp_dir = TempDir::new().unwrap();
+        let cache_path = temp_dir.path().join("pricing.json");
+        let models = rows
+            .iter()
+            .map(|&(name, rate)| {
+                let pricing = ModelPricing {
+                    input_cost_per_token: Some(rate),
+                    ..Default::default()
+                };
+                (name.to_string(), pricing)
+            })
+            .collect();
+        let cache = PricingCache {
+            fetched_at: i64::MAX,
+            models,
+        };
+        fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
+        let service = PricingService::from_cache_only_with_path(&cache_path).unwrap();
+        (service, temp_dir)
+    }
+
+    #[test]
+    fn test_dotted_key_matches_prefixed_and_suffixed_names() {
+        let (service, _temp) = service_with_rates(&[("gpt-5", 1.0), ("gpt-5.5", 5.0)]);
+        for name in ["openai/gpt-5.5", "gpt-5.5-high", "OpenAI/GPT-5.5"] {
+            let rate = service.get_pricing(name).unwrap().input_cost_per_token;
+            assert_eq!(rate, Some(5.0), "{name}");
+        }
     }
 
     fn create_test_service() -> (PricingService, TempDir) {
