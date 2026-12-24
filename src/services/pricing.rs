@@ -860,6 +860,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_date_suffix_is_not_read_as_a_minor_version() {
+        let (service, _temp) =
+            service_with_rates(&[("claude-fable-5", 10.0), ("claude-fable-5-2", 8.0)]);
+        let pricing = service.get_pricing("anthropic/claude-fable-5-20260101");
+        assert_eq!(pricing.unwrap().input_cost_per_token, Some(10.0));
+    }
+
     fn create_test_service() -> (PricingService, TempDir) {
         let temp_dir = TempDir::new().unwrap();
         let cache_path = temp_dir.path().join("pricing.json");
