@@ -138,7 +138,12 @@ pub trait CLIParser: Send + Sync {
             })
             .collect();
 
-        Ok(dedup_entries(all_entries))
+        Ok(self.dedup(all_entries))
+    }
+
+    /// Drop repeated copies of the same usage.
+    fn dedup(&self, entries: Vec<UsageEntry>) -> Vec<UsageEntry> {
+        dedup_entries(entries)
     }
 }
 
