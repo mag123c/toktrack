@@ -89,8 +89,8 @@ struct QwenUsageMetadata {
 
 /// Parser for Qwen Code usage data.
 pub struct QwenParser {
-    /// `~/.qwen` root (or `$QWEN_RUNTIME_DIR` / `$QWEN_HOME`). New-format logs
-    /// live under `projects/`, legacy logs under `tmp/*/chats/`.
+    /// `~/.qwen` root (or `$QWEN_HOME`). New-format logs live under `projects/`,
+    /// legacy logs under `tmp/*/chats/`.
     data_dir: PathBuf,
     source: &'static str,
 }
@@ -98,17 +98,16 @@ pub struct QwenParser {
 impl QwenParser {
     /// Create a parser with the default data directory.
     ///
-    /// Honors `QWEN_RUNTIME_DIR` then `QWEN_HOME` (either overrides `~/.qwen`).
+    /// Honors `QWEN_HOME` (overrides `~/.qwen`).
     pub fn new() -> Self {
-        let root = super::discovery::first_env_dir(&["QWEN_RUNTIME_DIR", "QWEN_HOME"])
-            .unwrap_or_else(|| {
-                directories::BaseDirs::new()
-                    .map(|d| d.home_dir().join(".qwen"))
-                    .unwrap_or_else(|| {
-                        eprintln!("[toktrack] Warning: Could not determine home directory");
-                        PathBuf::from(".")
-                    })
-            });
+        let root = super::discovery::first_env_dir(&["QWEN_HOME"]).unwrap_or_else(|| {
+            directories::BaseDirs::new()
+                .map(|d| d.home_dir().join(".qwen"))
+                .unwrap_or_else(|| {
+                    eprintln!("[toktrack] Warning: Could not determine home directory");
+                    PathBuf::from(".")
+                })
+        });
         Self {
             data_dir: root,
             source: "qwen",
@@ -309,10 +308,8 @@ mod tests {
     #[test]
     fn test_parser_name_and_data_dir_with_env() {
         let saved = std::env::var("QWEN_HOME").ok();
-        let saved_runtime = std::env::var("QWEN_RUNTIME_DIR").ok();
 
         std::env::remove_var("QWEN_HOME");
-        std::env::remove_var("QWEN_RUNTIME_DIR");
         let parser = QwenParser::new();
         assert_eq!(parser.name(), "qwen");
         assert!(parser.data_dir().ends_with(".qwen"));
@@ -323,25 +320,9 @@ mod tests {
             Path::new("/tmp/toktrack-qwen-env-test")
         );
 
-        std::env::set_var("QWEN_RUNTIME_DIR", "/tmp/toktrack-qwen-runtime-test");
-        assert_eq!(
-            QwenParser::new().data_dir(),
-            Path::new("/tmp/toktrack-qwen-runtime-test")
-        );
-
-        std::env::set_var("QWEN_RUNTIME_DIR", "");
-        assert_eq!(
-            QwenParser::new().data_dir(),
-            Path::new("/tmp/toktrack-qwen-env-test")
-        );
-
         match saved {
             Some(v) => std::env::set_var("QWEN_HOME", v),
             None => std::env::remove_var("QWEN_HOME"),
-        }
-        match saved_runtime {
-            Some(v) => std::env::set_var("QWEN_RUNTIME_DIR", v),
-            None => std::env::remove_var("QWEN_RUNTIME_DIR"),
         }
     }
 

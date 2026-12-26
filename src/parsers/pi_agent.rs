@@ -88,16 +88,10 @@ impl PiAgentParser {
     /// Create a new parser with default data directory (~/.pi/agent/sessions/).
     ///
     /// Honors `PI_CODING_AGENT_SESSION_DIR` (== `--session-dir`, canonical since
-    /// v0.71.0) with precedence over the legacy `PI_AGENT_DIR`, then
-    /// `PI_CODING_AGENT_DIR` (== `--agent-dir`), which keeps sessions in
-    /// `<dir>/sessions`.
+    /// v0.71.0) with precedence over the legacy `PI_AGENT_DIR`.
     pub fn new() -> Self {
         let data_dir =
             super::discovery::first_env_dir(&["PI_CODING_AGENT_SESSION_DIR", "PI_AGENT_DIR"])
-                .or_else(|| {
-                    super::discovery::first_env_dir(&["PI_CODING_AGENT_DIR"])
-                        .map(|d| d.join("sessions"))
-                })
                 .or_else(|| {
                     directories::BaseDirs::new()
                         .map(|d| d.home_dir().join(".pi").join("agent").join("sessions"))
@@ -336,31 +330,12 @@ mod tests {
     fn test_pi_session_dir_env_takes_precedence() {
         let saved_s = std::env::var("PI_CODING_AGENT_SESSION_DIR").ok();
         let saved_a = std::env::var("PI_AGENT_DIR").ok();
-        let saved_c = std::env::var("PI_CODING_AGENT_DIR").ok();
-        std::env::set_var("PI_CODING_AGENT_DIR", "/tmp/toktrack-pi-config");
         std::env::set_var("PI_AGENT_DIR", "/tmp/toktrack-pi-legacy");
         std::env::set_var("PI_CODING_AGENT_SESSION_DIR", "/tmp/toktrack-pi-session");
         assert_eq!(
             PiAgentParser::new().data_dir(),
             Path::new("/tmp/toktrack-pi-session")
         );
-
-        std::env::remove_var("PI_CODING_AGENT_SESSION_DIR");
-        assert_eq!(
-            PiAgentParser::new().data_dir(),
-            Path::new("/tmp/toktrack-pi-legacy")
-        );
-
-        std::env::remove_var("PI_AGENT_DIR");
-        assert_eq!(
-            PiAgentParser::new().data_dir(),
-            Path::new("/tmp/toktrack-pi-config/sessions")
-        );
-
-        std::env::set_var("PI_CODING_AGENT_DIR", "");
-        assert!(PiAgentParser::new()
-            .data_dir()
-            .ends_with(".pi/agent/sessions"));
         match saved_s {
             Some(v) => std::env::set_var("PI_CODING_AGENT_SESSION_DIR", v),
             None => std::env::remove_var("PI_CODING_AGENT_SESSION_DIR"),
@@ -368,10 +343,6 @@ mod tests {
         match saved_a {
             Some(v) => std::env::set_var("PI_AGENT_DIR", v),
             None => std::env::remove_var("PI_AGENT_DIR"),
-        }
-        match saved_c {
-            Some(v) => std::env::set_var("PI_CODING_AGENT_DIR", v),
-            None => std::env::remove_var("PI_CODING_AGENT_DIR"),
         }
     }
 

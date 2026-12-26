@@ -229,10 +229,9 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 | `CODEX_HOME` | Codex CLI (루트) | `~/.codex` (+ `/sessions`) |
 | `GEMINI_CLI_HOME` | Gemini CLI (홈 루트) | `~` (+ `/.gemini/tmp`, `/.cache/.gemini/tmp`) |
 | `ANTIGRAVITY_GEMINI_DIRS` | Antigravity (추가 `.gemini` 동급 루트, 기본 경로에 합산 · toktrack 전용) | 미설정 (Unix `:`, Windows `;` 구분; 각 경로 아래 `antigravity*/conversations/*.db` 탐색) |
-| `QWEN_RUNTIME_DIR` (이후 `QWEN_HOME`) | Qwen Code | `~/.qwen` (+ `/projects`, `/tmp`) |
+| `QWEN_HOME` | Qwen Code | `~/.qwen` (+ `/projects`, `/tmp`) |
 | `OPENCODE_DATA_DIR` / `XDG_DATA_HOME` | OpenCode | `~/.local/share/opencode` |
-| `OPENCODE_DB` | OpenCode (데이터베이스 파일, 상대 경로는 데이터 폴더 기준) | `opencode.db` |
-| `PI_CODING_AGENT_SESSION_DIR` (이후 `PI_AGENT_DIR`, `PI_CODING_AGENT_DIR`) | PI Agent | `~/.pi/agent/sessions` (`PI_CODING_AGENT_DIR` + `/sessions`) |
+| `PI_CODING_AGENT_SESSION_DIR` (이후 `PI_AGENT_DIR`) | PI Agent | `~/.pi/agent/sessions` |
 | `GROK_HOME` | Grok CLI | `~/.grok` (+ `/sessions`) |
 | `CLINE_SESSION_DATA_DIR` (그다음 `CLINE_DATA_DIR`, `CLINE_DIR`) | Cline | `~/.cline/data/sessions` (`CLINE_DATA_DIR` + `/sessions`, `CLINE_DIR` + `/data/sessions`) |
 
