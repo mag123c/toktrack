@@ -189,7 +189,7 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 | GitHub Copilot CLI | ✅ | `~/.copilot/session-state/*/events.jsonl` |
 | Codex CLI | ✅ | `~/.codex/sessions/` |
 | Gemini CLI | ✅ | `~/.gemini/tmp/*/chats/`, `~/.cache/.gemini/tmp/*/chats/` |
-| Qwen Code | ✅ | `~/.qwen/projects/*/chats/` |
+| Qwen Code | ✅ | `~/.qwen/projects/*/chats/`, `~/.qwen/projects/*/subagents/` |
 | OpenCode | ✅ | `~/.local/share/opencode/opencode.db` |
 | PI Agent | ✅ | `~/.pi/agent/sessions/` |
 | Antigravity | ✅ | `~/.gemini/antigravity*/conversations/*.db` |

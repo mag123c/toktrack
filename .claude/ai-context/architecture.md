@@ -51,7 +51,7 @@ trait CLIParser: Send + Sync {
 | ClaudeCodeParser | JSONL | ~/.claude/projects/ | ✅ |
 | CodexParser | JSONL | ~/.codex/{sessions,archived_sessions}/ | ✅ |
 | GeminiParser | JSON + JSONL | ~/.gemini/tmp/*/chats/ (+ ~/.cache/.gemini/tmp/*/chats/) | ✅ (second root holds macOS Seatbelt sandbox sessions) |
-| QwenParser | JSONL | ~/.qwen/projects/*/{chats,chats/archive,subagents/*}/ | ✅ (`QWEN_RUNTIME_DIR` then `QWEN_HOME`; subagent lines name no model → `agent-<id>.meta.json`; dedup by line `uuid` so forked copies count once) |
+| QwenParser | JSONL | ~/.qwen/projects/*/{chats,chats/archive,subagents/*}/ | ✅ (`QWEN_RUNTIME_DIR` then `QWEN_HOME`; subagent lines name no model → `agent-<id>.meta.json`; dedup by line `uuid`, model and token counts so forked copies count once) |
 | GeminiParser (qwen) | JSON + JSONL | ~/.qwen/tmp/*/chats/ | ✅ Qwen Code ≤ 0.17 (Gemini fork, source="qwen"), read through QwenParser |
 | OpenCodeParser | SQLite (v1 `message` + v2 `session_message`) + JSON fallback | ~/.local/share/opencode/{opencode.db, storage/message/} (`OPENCODE_DB` replaces the db file) | ✅ (v2 rows read first and deduplicated against migrated v1 rows by (message, session); v2 counts `assistant` and `compaction` rows; rows are parsed as they stream, since v2 `data` embeds the full response) |
 | PiAgentParser | JSONL | ~/.pi/agent/sessions/ | ✅ (`PI_CODING_AGENT_SESSION_DIR`, `PI_AGENT_DIR`, `PI_CODING_AGENT_DIR` + `/sessions`, in that order) |

@@ -544,6 +544,15 @@ mod tests {
     }
 
     #[test]
+    fn test_subagent_empty_sidecar_model_falls_back_to_cli_flags() {
+        let entries = parse_subagent(
+            &subagent_line(""),
+            Some(r#"{"model":"","persistedCliFlags":{"model":"qwen3.7-max"}}"#),
+        );
+        assert_eq!(entries[0].model.as_deref(), Some("qwen3.7-max"));
+    }
+
+    #[test]
     fn test_subagent_line_model_wins_over_sidecar() {
         let entries = parse_subagent(
             &subagent_line("\"model\":\"line-model\","),
