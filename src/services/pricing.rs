@@ -2965,9 +2965,16 @@ web_search_per_request = 0.01
         )
         .unwrap();
         let mut models = HashMap::new();
-        restore_retired(&mut models, table(&[("dashscope/qwen-ranged", ranged)]));
+        restore_retired(
+            &mut models,
+            table(&[
+                ("dashscope/qwen-ranged", ranged.clone()),
+                ("reseller/qwen-ranged", ranged),
+            ]),
+        );
 
         assert!(models["dashscope/qwen-ranged"].tiered_pricing.is_some());
+        assert!(!models.contains_key("reseller/qwen-ranged"));
     }
 
     #[test]
