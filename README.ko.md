@@ -201,22 +201,25 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 > GitHub Copilot CLI의 경우, 표시되는 값은 실제 구독료나 크레딧 소모량이 아니라 API 상응 비용입니다.
 > 자체 비용을 기록하는 소스(Grok CLI, Cline, OpenCode, PI Agent, 구버전 Claude 로그)는 그 값을 그대로 사용하므로
 > 추정치가 아닙니다. `~` 마커는 엔트리 단위가 아니라 소스 단위라서, 한 소스 안에서 상위 비용이 없는 엔트리가
-> 하나라도 있으면 그 소스 전체가 추정치로 표시됩니다. 자체 비용을 보고하지 않은 Grok 턴은 가격표로 폴백하는데
-> 가격표에 `grok-4.6` 키가 없어서 합계에 $0으로 들어갑니다.
+> 하나라도 있으면 그 소스 전체가 추정치로 표시됩니다. 자체 비용을 보고하지 않은 Grok 턴은 가격표의 Grok
+> 단가로 추정합니다.
 > 네트워크가 없을 때도 번들된 스냅샷으로 가격 계산이 동작합니다.
+> LiteLLM이 목록에서 지운 모델도 대부분 마지막으로 공개된 가격으로 계속 계산합니다.
+> LiteLLM에 시작 날짜와 함께 올라온 가격 변경은 그 날짜 이후의 사용량부터 적용합니다.
 > 1시간 캐시 쓰기는 별도의 높은 단가로, Claude Code의 fast 모드(`/fast`) 요청은 제공사 fast 배수로 계산됩니다.
+> 긴 프롬프트를 비싸게 받는 모델(Haiku 5.5는 100K, Gemini와 Grok은 200K, GPT는 272K 초과)은 요청 전체를
+> 높은 단가로 계산합니다. GitHub Copilot CLI와 Grok CLI 로그에는 여러 요청의 합계만 있어 항상 기본 단가로
+> 계산합니다.
 > LiteLLM에 가격이 없는 모델은 비용 자리에 `?`가 떠서 $0을 무료 사용으로 오해하지 않게 합니다.
 
 > Codex의 Fast 비용은 세션에 기록된 `thread_settings_applied.thread_settings.service_tier`
 > 스냅샷을 따릅니다. `priority`와 구버전 값 `fast`는 Fast 단가로, 나머지 값이나 누락은 Standard로
 > 계산됩니다. Codex가 tier를 남기는 자리는 이 이벤트뿐이고 이 이벤트가 하나도 없는 세션도 많아서,
 > tier 기록이 없는 사용량은 현재 로컬 설정을 끌어다 쓰지 않고 Standard로 남습니다. Fast 모드로 돌린
-> 모든 세션이 아니라 tier를 기록한 세션에만 Fast 단가가 붙는다고 보시면 됩니다. 모델별 배수는
-> [ccusage의 모델 표](https://github.com/ccusage/ccusage/blob/main/rust/crates/ccusage-core/src/fast-multiplier-overrides.json)와
-> 같습니다(GPT-5.5는 2.5배, GPT-5.3-Codex와 GPT-5.4, GPT-5.6/Sol/Terra/Luna, GPT-6 Astra는 2배).
-> 공개된 Fast 단가가 없는 모델은 Standard로 둡니다. 이 값들은 달러 기준 추정치이지 ChatGPT 크레딧
-> 잔액이 아닙니다. 업그레이드하면 로그가 남아 있는 날짜는 다시 계산하고, 로그가 사라진 날짜의 캐시
-> 기록은 그대로 보존합니다.
+> 모든 세션이 아니라 tier를 기록한 세션에만 Fast 단가가 붙는다고 보시면 됩니다. 배수는 LiteLLM에 있는
+> 그 모델의 Fast 단가에서 나오며, 공개된 Fast 단가가 없는 모델은 Standard로 둡니다. 이 값들은 달러 기준
+> 추정치이지 ChatGPT 크레딧 잔액이 아닙니다. 업그레이드하면 로그가 남아 있는 날짜는 다시 계산하고,
+> 로그가 사라진 날짜의 캐시 기록은 그대로 보존합니다.
 
 ### 환경 변수
 
@@ -239,7 +242,7 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 export CLAUDE_CONFIG_DIR="/path/to/.claude"
 ```
 
-커스텀 가격(`web_search`/`web_fetch` 요청당 단가 포함)은 `~/.toktrack/pricing.toml`에 설정할 수 있습니다. 모든 단가는 미국 달러로 입력합니다. 토큰 단가는 100만 토큰당 USD, `web_search`/`web_fetch`는 요청당 USD입니다. toktrack에는 통화 설정이 없으며, 모든 비용은 USD로 계산·합산·표시됩니다.
+커스텀 가격은 `~/.toktrack/pricing.toml`에 설정할 수 있습니다. 모든 단가는 미국 달러로 입력합니다. 토큰 단가는 100만 토큰당 USD, `[global]` 아래의 `web_search_per_request`와 `web_fetch_per_request`는 요청당 USD입니다. 이름이 `_above_200k`로 끝나는 단가는 프롬프트가 200K 토큰을 넘는 요청 전체에 기본 단가 대신 적용합니다. toktrack에는 통화 설정이 없으며, 모든 비용은 USD로 계산·합산·표시됩니다.
 
 ## 성능
 
