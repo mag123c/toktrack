@@ -57,6 +57,10 @@ impl SearchContextCost {
 /// Pricing information for a model
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModelPricing {
+    /// Set on rows that hold nothing but a pointer to another row. Read by
+    /// `resolve_aliases`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +226,19 @@ pub fn restore_retired(
             models.insert(key, old);
         }
     }
+}
+
+/// LiteLLM lists names such as `gpt-sol-latest` only as a pointer to the model
+/// they stand for. Gives them that model's prices.
+pub fn resolve_aliases(models: &mut HashMap<String, ModelPricing>) {
+    let resolved: Vec<_> = models
+        .iter()
+        .filter_map(|(name, row)| {
+            let target = models.get(row.alias_of.as_ref()?)?;
+            Some((name.clone(), target.clone()))
+        })
+        .collect();
+    models.extend(resolved);
 }
 
 /// Resolve the single active tiered breakpoint for a token kind. A model
@@ -428,6 +445,7 @@ impl PricingService {
         let to_per_token = |v: Option<f64>| v.map(|x| x / 1_000_000.0);
 
         Some(ModelPricing {
+            alias_of: None,
             input_cost_per_token: to_per_token(custom_model.input),
             output_cost_per_token: to_per_token(custom_model.output),
             cache_creation_input_token_cost: to_per_token(custom_model.cache_creation),
@@ -550,21 +568,27 @@ impl PricingService {
             .send()
             .map_err(|e| format!("HTTP request failed: {}", e))?;
 
-        let mut models: HashMap<String, ModelPricing> = response
+        let models = response
             .json()
             .map_err(|e| format!("JSON parse error: {}", e))?;
+        Ok(Self::downloaded_cache(models))
+    }
+
+    /// Completes a table as LiteLLM publishes it.
+    fn downloaded_cache(mut models: HashMap<String, ModelPricing>) -> PricingCache {
         Self::restore_from_snapshot(&mut models);
+        resolve_aliases(&mut models);
 
         let fetched_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        Ok(PricingCache {
+        PricingCache {
             fetched_at,
             version: PRICING_CACHE_VERSION,
             models,
-        })
+        }
     }
 
     /// Get cost, using pre-calculated cost_usd if available (auto mode)
@@ -1369,21 +1393,11 @@ mod tests {
     }
 
     #[test]
-    fn test_bare_qwen_and_grok_ids_resolve_in_the_vendored_snapshot() {
-        let service = PricingService::from_parts(
-            PricingService::snapshot_cache(),
-            PathBuf::from("/dev/null"),
-            None,
-        );
-
-        for (model, key) in [
-            ("qwen3.7-max", "dashscope/qwen3.7-max"),
-            ("grok-4.6", "xai/grok-4.6"),
-        ] {
-            let expected = service.cache.models[key].input_cost_per_token;
-            assert!(expected.is_some(), "{key}");
-            assert_eq!(input_rate(&service, model), expected, "{model}");
-        }
+    fn test_bare_qwen_and_grok_ids_resolve_to_their_vendors_keys() {
+        let service =
+            service_with_input_rates(&[("dashscope/qwen3.7-max", 1.0), ("xai/grok-4.6", 2.0)]);
+        assert_eq!(input_rate(&service, "qwen3.7-max"), Some(1.0));
+        assert_eq!(input_rate(&service, "grok-4.6"), Some(2.0));
     }
 
     #[test]
@@ -2842,6 +2856,35 @@ web_search_per_request = 0.01
         ] {
             assert_eq!(first_party_name(key), name, "{key}");
         }
+    }
+
+    #[test]
+    fn test_downloaded_table_is_completed() {
+        let downloaded: HashMap<String, ModelPricing> = serde_json::from_str(
+            r#"{
+                "gpt-current": { "input_cost_per_token": 1.0, "output_cost_per_token": 2.0 },
+                "gpt-latest": { "alias_of": "gpt-current" },
+                "xai/grok-current": { "input_cost_per_token": 3.0, "output_cost_per_token": 4.0 },
+                "xai/grok-latest": { "alias_of": "xai/grok-current" },
+                "claude-3-latest": { "alias_of": "claude-3-5-sonnet-20241022" },
+                "lost-latest": { "alias_of": "no-such-model" }
+            }"#,
+        )
+        .unwrap();
+
+        let cache = PricingService::downloaded_cache(downloaded);
+        assert!(!cache.is_expired());
+        let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
+
+        assert_eq!(input_rate(&service, "gpt-latest"), Some(1.0));
+        assert_eq!(input_rate(&service, "grok-latest"), Some(3.0));
+        // Retired models come from the vendored snapshot, also behind an alias.
+        assert_eq!(
+            input_rate(&service, "claude-3-5-sonnet-20241022"),
+            Some(3e-06)
+        );
+        assert_eq!(input_rate(&service, "claude-3-latest"), Some(3e-06));
+        assert_eq!(input_rate(&service, "lost-latest"), None);
     }
 
     #[test]
