@@ -571,12 +571,11 @@ impl CodexParser {
         let reader = open_rollout(path).map_err(ToktrackError::Io)?;
         let mut entries: Vec<UsageEntry> = Vec::new();
         let mut current_model: Option<String> = None;
+        // A running turn keeps the tier it started with; the tier chosen last
+        // applies from the next turn.
         let mut speed = Speed::Standard;
-        // A running turn keeps the tier it started with, so a tier recorded after
-        // the turn's first request waits here for the next turn.
-        let mut next_speed: Option<Speed> = None;
-        // Whether the running turn has made a request; `None` before any turn.
-        let mut turn_has_request: Option<bool> = None;
+        let mut chosen_speed: Option<Speed> = None;
+        let mut in_turn = false;
         let mut primary_session: Option<String> = None;
         let mut session_id: Option<String> = None;
         let mut fork_edges: ForkEdges = Vec::new();
@@ -606,13 +605,16 @@ impl CodexParser {
             match self.parse_line(&mut line_bytes) {
                 ParseResult::Skip => {}
                 ParseResult::TurnStarted => {
-                    speed = next_speed.take().unwrap_or(speed);
-                    turn_has_request = Some(false);
+                    speed = chosen_speed.unwrap_or(speed);
+                    in_turn = true;
                 }
-                ParseResult::Speed(tier) if turn_has_request == Some(true) => {
-                    next_speed = Some(tier);
+                ParseResult::Speed(tier) => {
+                    // The first settings in a file are those of the running turn.
+                    if !in_turn || chosen_speed.is_none() {
+                        speed = tier;
+                    }
+                    chosen_speed = Some(tier);
                 }
-                ParseResult::Speed(tier) => speed = tier,
                 ParseResult::TurnContext { model, cwd } => {
                     if model.is_some() {
                         current_model = model;
@@ -680,7 +682,8 @@ impl CodexParser {
                     {
                         continue;
                     }
-                    turn_has_request = turn_has_request.map(|_| true);
+                    // A request settles its turn's tier, recorded or not.
+                    chosen_speed.get_or_insert(speed);
 
                     // Normalize: input_tokens = non-cached only (Claude convention).
                     // Cache writes are part of the input, so they never add to it.
@@ -1195,13 +1198,25 @@ mod tests {
                 json!({"type":"token_count", "info":{"total_token_usage":usage(n), "last_token_usage":usage(1)}}),
             )
         };
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("session.jsonl");
-        let lines = [
+        let speeds = |lines: &[String]| {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("session.jsonl");
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            let entries = CodexParser::with_data_dir(temp.path().into())
+                .parse_file(&path)
+                .unwrap();
+            entries
+                .iter()
+                .map(|e| e.price_modifiers.speed)
+                .collect::<Vec<_>>()
+        };
+
+        let changed_in_and_between_turns = [
             turn(),
-            // The tier a turn starts with is written after the turn begins.
+            // A file's first settings are those of the turn already running.
             tier("priority"),
             request(1),
+            tier("default"),
             tier("ultrafast"),
             request(2),
             // Compaction writes the settings again.
@@ -1209,28 +1224,35 @@ mod tests {
             request(3),
             event(json!({"type":"task_complete"})),
             turn(),
-            request(4),
+            // Too late for this turn, even before its first request.
             tier("default"),
-            request(5),
+            request(4),
             event(json!({"type":"turn_aborted"})),
             tier("priority"),
             turn(),
             // The previous turn's snapshot, written once more.
-            request(5),
+            request(4),
             tier("default"),
+            request(5),
+            turn(),
             request(6),
         ];
-        std::fs::write(&path, lines.join("\n")).unwrap();
-
-        let entries = CodexParser::with_data_dir(temp.path().into())
-            .parse_file(&path)
-            .unwrap();
         assert_eq!(
-            entries
-                .iter()
-                .map(|e| e.price_modifiers.speed)
-                .collect::<Vec<_>>(),
-            [Fast, Fast, Fast, Ultrafast, Ultrafast, Standard]
+            speeds(&changed_in_and_between_turns),
+            [Fast, Fast, Fast, Ultrafast, Fast, Standard]
+        );
+
+        let first_recorded_after_a_request = [
+            turn(),
+            request(1),
+            tier("ultrafast"),
+            request(2),
+            turn(),
+            request(3),
+        ];
+        assert_eq!(
+            speeds(&first_recorded_after_a_request),
+            [Standard, Standard, Ultrafast]
         );
     }
 
