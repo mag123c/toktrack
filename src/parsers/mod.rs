@@ -98,9 +98,10 @@ pub trait CLIParser: Send + Sync {
         false
     }
 
-    /// Days after which the tool deletes its own logs, if it does so by default.
-    /// A day at least this old may have only part of its logs left, so the cache
-    /// must not replace it with a smaller recomputed one.
+    /// Age in days from which a source's logs can no longer be assumed complete,
+    /// because the tool deletes them by default or users commonly prune them.
+    /// The cache must not replace a day at least this old with a smaller
+    /// recomputed one.
     fn log_retention_days(&self) -> Option<i64> {
         None
     }

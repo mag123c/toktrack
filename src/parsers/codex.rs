@@ -335,6 +335,13 @@ impl CLIParser for CodexParser {
         "**/*.jsonl"
     }
 
+    /// Codex has no age-based cleanup, but its rollouts grow large and may be pruned
+    /// from outside. A `CACHE_VERSION` bump would then shrink the days whose
+    /// rollouts are only partly left.
+    fn log_retention_days(&self) -> Option<i64> {
+        Some(30)
+    }
+
     // `retroactive_reconciliation` is deliberately left at the default: resumed
     // sessions make old-dated entries in a recent file the norm here, so opting
     // in would force a full reparse on nearly every run. See
