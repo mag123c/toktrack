@@ -2801,6 +2801,7 @@ web_search_per_request = 0.01
             ("claude-opus-4-20250514", 15.0, 75.0),
             ("claude-sonnet-4-20250514", 3.0, 15.0),
             ("claude-3-7-sonnet-20250219", 3.0, 15.0),
+            ("claude-3-5-haiku-latest", 0.8, 4.0),
             ("gemini-3-pro-preview", 2.0, 12.0),
             ("codex-mini-latest", 1.5, 6.0),
         ] {
@@ -2814,6 +2815,31 @@ web_search_per_request = 0.01
                 (per_million(pricing.output_cost_per_token) - output).abs() < 1e-9,
                 "{key} output"
             );
+        }
+    }
+
+    /// Anthropic bills a 1h cache write at twice the input price. For some models
+    /// LiteLLM had another value, or none, when it removed them.
+    #[test]
+    fn test_vendored_snapshot_prices_claude_1h_cache_writes_at_twice_the_input() {
+        let models = PricingService::snapshot_cache().models;
+        for (key, pricing) in models.iter().filter(|(k, _)| k.starts_with("claude-")) {
+            for (input, write_1h) in [
+                (
+                    pricing.input_cost_per_token,
+                    pricing.cache_creation_input_token_cost_above_1hr,
+                ),
+                (
+                    pricing.input_cost_per_token_above_200k_tokens,
+                    pricing.cache_creation_input_token_cost_above_1hr_above_200k_tokens,
+                ),
+            ] {
+                let (input, write_1h) = (input.unwrap_or(0.0), write_1h.unwrap_or(0.0));
+                assert!(
+                    (write_1h - 2.0 * input).abs() < 1e-12,
+                    "{key}: {write_1h} for an input price of {input}"
+                );
+            }
         }
     }
 
