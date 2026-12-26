@@ -306,7 +306,7 @@ Each source's data directory can be overridden (matching the upstream CLI's own 
 export CLAUDE_CONFIG_DIR="/path/to/.claude"
 ```
 
-Custom pricing (including `web_search` / `web_fetch` per-request rates) can be set in `~/.toktrack/pricing.toml`. Enter every rate in US dollars: token rates as USD per 1M tokens, and `web_search` / `web_fetch` as USD per request. Rates ending in `_above_200k` replace the base rates for a whole request whose prompt passes 200K tokens. toktrack has no currency setting; all costs are computed, summed and shown in USD.
+Custom pricing can be set in `~/.toktrack/pricing.toml`. Enter every rate in US dollars: token rates as USD per 1M tokens, and `web_search_per_request` / `web_fetch_per_request` (under `[global]`) as USD per request. Rates ending in `_above_200k` replace the base rates for a whole request whose prompt passes 200K tokens. toktrack has no currency setting; all costs are computed, summed and shown in USD.
 
 
 ## Performance
