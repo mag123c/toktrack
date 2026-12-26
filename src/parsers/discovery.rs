@@ -6,12 +6,17 @@
 //! - Codex: `CODEX_HOME` (root; sessions live under `$CODEX_HOME/sessions`, and
 //!   finished ones under `$CODEX_HOME/archived_sessions`)
 //! - Claude: `CLAUDE_CONFIG_DIR` (root; projects under `$CLAUDE_CONFIG_DIR/projects`)
-//! - Gemini: `GEMINI_CLI_HOME` (home root; data under `$GEMINI_CLI_HOME/.gemini/tmp`)
+//! - Gemini: `GEMINI_CLI_HOME` (home root; data under `$GEMINI_CLI_HOME/.gemini/tmp`
+//!   and, from the macOS Seatbelt sandbox, `$GEMINI_CLI_HOME/.cache/.gemini/tmp`)
+//! - Qwen: `QWEN_RUNTIME_DIR` then `QWEN_HOME` (root; data under `projects/` and
+//!   `tmp/`)
 //! - Antigravity: `GEMINI_CLI_HOME` for the default root (`$GEMINI_CLI_HOME/.gemini`)
 //!   plus toktrack's additive `ANTIGRAVITY_GEMINI_DIRS` OS path list (`:` on Unix,
 //!   `;` on Windows), where each entry acts like `~/.gemini`
-//! - OpenCode: `OPENCODE_DATA_DIR` (full data dir) / `XDG_DATA_HOME` (base)
+//! - OpenCode: `OPENCODE_DATA_DIR` (full data dir) / `XDG_DATA_HOME` (base), and
+//!   `OPENCODE_DB` (database file; relative paths start at the data dir)
 //! - PI Agent: `PI_CODING_AGENT_SESSION_DIR` (== `--session-dir`) then `PI_AGENT_DIR`
+//!   then `PI_CODING_AGENT_DIR` (== `--agent-dir`; sessions under `<dir>/sessions`)
 //! - Grok: `GROK_HOME` (root; sessions under `$GROK_HOME/sessions`)
 //! - Cline: `CLINE_SESSION_DATA_DIR` (sessions dir) then `CLINE_DATA_DIR` (data
 //!   dir) then `CLINE_DIR` (root; data under `$CLINE_DIR/data`)

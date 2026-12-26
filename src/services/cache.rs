@@ -1269,7 +1269,12 @@ mod tests {
             .collect();
         assert_eq!(
             declared,
-            [("claude-code", 30), ("codex", 30), ("gemini", 30)]
+            [
+                ("claude-code", 30),
+                ("codex", 30),
+                ("gemini", 30),
+                ("qwen", 30)
+            ]
         );
     }
 

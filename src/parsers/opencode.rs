@@ -73,6 +73,7 @@ impl OpenCodeParser {
     ///
     /// Honors `OPENCODE_DATA_DIR` (the full data dir) then `XDG_DATA_HOME`
     /// (base; `<XDG_DATA_HOME>/opencode`), falling back to the XDG default.
+    /// `OPENCODE_DB` names another database file, relative to the data dir.
     pub fn new() -> Self {
         let base = super::discovery::first_env_dir(&["OPENCODE_DATA_DIR"])
             .or_else(|| {
@@ -86,7 +87,11 @@ impl OpenCodeParser {
                         PathBuf::from(".")
                     })
             });
-        Self::with_base_dir(base)
+        let mut parser = Self::with_base_dir(base.clone());
+        if let Some(db) = super::discovery::first_env_dir(&["OPENCODE_DB"]) {
+            parser.db_path = base.join(db);
+        }
+        parser
     }
 
     /// Construct from an OpenCode base directory (contains both `opencode.db`
@@ -468,12 +473,46 @@ mod tests {
     fn opencode_data_dir_env_override() {
         // OPENCODE_DATA_DIR is the full data dir → json/db derive from it.
         let saved = std::env::var("OPENCODE_DATA_DIR").ok();
+        let saved_db = std::env::var("OPENCODE_DB").ok();
+        std::env::remove_var("OPENCODE_DB");
         std::env::set_var("OPENCODE_DATA_DIR", "/tmp/toktrack-oc-data");
         let parser = OpenCodeParser::new();
         assert_eq!(
             parser.data_dir(),
             Path::new("/tmp/toktrack-oc-data/storage/message")
         );
+        assert_eq!(
+            parser.db_path,
+            Path::new("/tmp/toktrack-oc-data/opencode.db")
+        );
+
+        // A relative `OPENCODE_DB` is resolved against the data dir.
+        std::env::set_var("OPENCODE_DB", "custom.db");
+        let parser = OpenCodeParser::new();
+        assert_eq!(parser.db_path, Path::new("/tmp/toktrack-oc-data/custom.db"));
+        assert_eq!(
+            parser.data_dir(),
+            Path::new("/tmp/toktrack-oc-data/storage/message")
+        );
+
+        let absolute = std::env::temp_dir().join("toktrack-oc-elsewhere.db");
+        std::env::set_var("OPENCODE_DB", &absolute);
+        assert_eq!(OpenCodeParser::new().db_path, absolute);
+        assert_eq!(
+            OpenCodeParser::with_base_dir(PathBuf::from("/tmp/base")).db_path,
+            Path::new("/tmp/base/opencode.db")
+        );
+
+        std::env::set_var("OPENCODE_DB", "");
+        assert_eq!(
+            OpenCodeParser::new().db_path,
+            Path::new("/tmp/toktrack-oc-data/opencode.db")
+        );
+
+        match saved_db {
+            Some(v) => std::env::set_var("OPENCODE_DB", v),
+            None => std::env::remove_var("OPENCODE_DB"),
+        }
         match saved {
             Some(v) => std::env::set_var("OPENCODE_DATA_DIR", v),
             None => std::env::remove_var("OPENCODE_DATA_DIR"),
