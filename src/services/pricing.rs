@@ -776,7 +776,14 @@ impl PricingService {
 
         let rates = pricing.rates(prompt_tokens(entry));
         let input = entry.input_tokens as f64 * rates.input;
-        let output = entry.output_tokens as f64 * rates.output;
+        // A thinking price above the output price covers the whole reply: Alibaba
+        // lists it as "chain-of-thought + response".
+        let output_rate = if entry.reasoning_tokens > 0 {
+            rates.output.max(rates.reasoning)
+        } else {
+            rates.output
+        };
+        let output = entry.output_tokens as f64 * output_rate;
         let cache_read = entry.cache_read_tokens as f64 * rates.cache_read;
 
         // Cache creation: use TTL-aware pricing only when the entry carries a TTL
@@ -3337,6 +3344,32 @@ web_search_per_request = 0.01
         let mut entry = make_entry(Some("thinker"), 0, 0, 0, 0, None);
         entry.reasoning_tokens = 1_000;
         assert_cost(&service, &entry, 1_000.0 * 3e-06);
+    }
+
+    #[test]
+    fn test_reply_with_thinking_is_billed_at_a_higher_thinking_price() {
+        let service = service_from_json(
+            r#"{
+                "dashscope/qwen-turbo": {
+                    "input_cost_per_token": 5e-08,
+                    "output_cost_per_token": 2e-07,
+                    "output_cost_per_reasoning_token": 5e-07
+                },
+                "sonar-deep-research": {
+                    "input_cost_per_token": 2e-06,
+                    "output_cost_per_token": 8e-06,
+                    "output_cost_per_reasoning_token": 3e-06
+                }
+            }"#,
+        );
+        let mut entry = make_entry(Some("qwen-turbo"), 0, 1_000, 0, 0, None);
+        assert_cost(&service, &entry, 1_000.0 * 2e-07);
+        entry.reasoning_tokens = 500;
+        assert_cost(&service, &entry, 1_500.0 * 5e-07);
+
+        // A lower thinking price covers only the thinking.
+        entry.model = Some("sonar-deep-research".into());
+        assert_cost(&service, &entry, 1_000.0 * 8e-06 + 500.0 * 3e-06);
     }
 
     #[test]
