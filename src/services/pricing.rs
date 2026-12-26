@@ -979,7 +979,7 @@ impl PricingService {
         // Ranked by (matched name length, shorter raw key) so the longest match
         // wins and, on a tie, the unprefixed key beats its prefixed twin.
         let mut best: Option<((usize, std::cmp::Reverse<usize>), &String)> = None;
-        for key in self.cache.models.keys() {
+        for (key, pricing) in &self.cache.models {
             let key_lower = key.to_lowercase();
             // Third-party listings (azure/, openrouter/, etc.) are skipped.
             let Some(name) = first_party_name(&key_lower) else {
@@ -987,7 +987,10 @@ impl PricingService {
             };
             let rank = (name.len(), std::cmp::Reverse(key.len()));
             let found = if FULL_NAME_VENDORS.iter().any(|v| key_lower.starts_with(v)) {
-                written.rsplit('/').next() == Some(name)
+                // These vendors discount cached input. Where LiteLLM lacks that price,
+                // agent usage would come out several times too high.
+                pricing.cache_read_input_token_cost.is_some()
+                    && lower.rsplit('/').next() == Some(&super::normalize_model_name(name))
             } else {
                 lower.contains(name)
                     || written.match_indices(name).any(|(at, _)| {
@@ -1449,6 +1452,7 @@ mod tests {
                     key.to_string(),
                     ModelPricing {
                         input_cost_per_token: Some(*rate),
+                        cache_read_input_token_cost: Some(rate / 10.0),
                         ..Default::default()
                     },
                 )
@@ -1595,6 +1599,8 @@ mod tests {
             ("glm-5", Some(1.0)),
             ("GLM-5.3-Flash", Some(2.0)),
             ("z-ai/glm-5.3-flash", Some(2.0)),
+            ("z-ai/glm-5.3-flash-20260901", Some(2.0)),
+            ("glm-5-3-flash", Some(2.0)),
             ("kimi-k2.7-code", Some(3.0)),
             ("MiniMax-M2", Some(4.0)),
             // Variants with their own price, which LiteLLM does not list.
@@ -1604,6 +1610,24 @@ mod tests {
             ("MiniMax-M2.7", None),
         ] {
             assert_eq!(input_rate(&service, model), rate, "{model}");
+        }
+    }
+
+    #[test]
+    fn test_glm_kimi_and_minimax_rows_without_a_cache_read_price_are_not_used() {
+        for (cache_read, expected) in [(Some(0.03), Some(0.2)), (None, None)] {
+            let row = ModelPricing {
+                input_cost_per_token: Some(0.2),
+                cache_read_input_token_cost: cache_read,
+                ..Default::default()
+            };
+            let cache = PricingCache {
+                fetched_at: 0,
+                version: PRICING_CACHE_VERSION,
+                models: HashMap::from([("zai/glm-4.5-air".to_string(), row)]),
+            };
+            let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
+            assert_eq!(input_rate(&service, "glm-4.5-air"), expected);
         }
     }
 
@@ -2896,6 +2920,7 @@ web_search_per_request = 0.01
             ("claude-3-5-haiku-latest", 0.8, 4.0),
             ("gemini-3-pro-preview", 2.0, 12.0),
             ("codex-mini-latest", 1.5, 6.0),
+            ("moonshot/kimi-k2-0905-preview", 0.6, 2.5),
         ] {
             let pricing = models.get(key).unwrap_or_else(|| panic!("{key} missing"));
             let per_million = |rate: Option<f64>| rate.unwrap_or(0.0) * 1e6;
@@ -3365,6 +3390,28 @@ web_search_per_request = 0.01
             let above = make_entry(Some(model), threshold + 1, 0, 0, 0, None);
             assert_cost(&service, &above, (threshold + 1) as f64 * 2e-06);
         }
+    }
+
+    #[test]
+    fn test_prompt_over_512k_raises_every_rate() {
+        let service = service_from_json(
+            r#"{
+                "minimax/MiniMax-M3": {
+                    "input_cost_per_token": 3e-07,
+                    "output_cost_per_token": 1.2e-06,
+                    "cache_read_input_token_cost": 6e-08,
+                    "input_cost_per_token_above_512k_tokens": 6e-07,
+                    "output_cost_per_token_above_512k_tokens": 2.4e-06,
+                    "cache_read_input_token_cost_above_512k_tokens": 1.2e-07
+                }
+            }"#,
+        );
+        let entry = make_entry(Some("MiniMax-M3"), 1_000, 2_000, 512_000, 0, None);
+        assert_cost(
+            &service,
+            &entry,
+            1_000.0 * 6e-07 + 512_000.0 * 1.2e-07 + 2_000.0 * 2.4e-06,
+        );
     }
 
     #[test]
