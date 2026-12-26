@@ -227,6 +227,13 @@ impl CLIParser for ClaudeCodeParser {
         "**/*.jsonl"
     }
 
+    /// Claude Code's default `cleanupPeriodDays`. The setting itself is not read:
+    /// raising it does not bring back transcripts that are already gone. Days
+    /// younger than this are not protected for users who lowered it.
+    fn log_retention_days(&self) -> Option<i64> {
+        Some(30)
+    }
+
     fn parse_file(&self, path: &Path) -> Result<Vec<UsageEntry>> {
         let file = File::open(path).map_err(ToktrackError::Io)?;
         let reader = BufReader::new(file);

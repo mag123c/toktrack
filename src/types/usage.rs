@@ -190,10 +190,10 @@ impl DailySummary {
     /// Total across all token categories — matches the daily table's Total column.
     pub fn total_tokens(&self) -> u64 {
         self.total_input_tokens
-            + self.total_output_tokens
-            + self.total_cache_read_tokens
-            + self.total_cache_creation_tokens
-            + self.total_reasoning_tokens
+            .saturating_add(self.total_output_tokens)
+            .saturating_add(self.total_cache_read_tokens)
+            .saturating_add(self.total_cache_creation_tokens)
+            .saturating_add(self.total_reasoning_tokens)
     }
 }
 
