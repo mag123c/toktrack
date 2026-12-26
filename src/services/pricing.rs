@@ -464,8 +464,7 @@ pub fn first_party_name(key: &str) -> Option<&str> {
 
 /// LiteLLM deletes retired models, which would reprice their old usage at $0.
 /// Fills them back in from `previous`. An entry still listed only regains its
-/// `fast` multiplier and, at an unchanged input price, a cache read price it
-/// lacks: other removed rates can be real price cuts.
+/// `fast` multiplier: other removed rates can be real price cuts.
 pub fn restore_retired(
     models: &mut HashMap<String, ModelPricing>,
     previous: HashMap<String, ModelPricing>,
@@ -473,11 +472,6 @@ pub fn restore_retired(
     let is_rate = |rate: Option<f64>| rate.is_some_and(|r| r > 0.0);
     for (key, old) in previous {
         if let Some(current) = models.get_mut(&key) {
-            if current.cache_read_input_token_cost.is_none()
-                && current.input_cost_per_token == old.input_cost_per_token
-            {
-                current.cache_read_input_token_cost = old.cache_read_input_token_cost;
-            }
             if let Some(&fast) = old
                 .provider_specific_entry
                 .iter()
@@ -494,6 +488,28 @@ pub fn restore_retired(
                 || is_rate(old.input_cost_per_token) && is_rate(old.output_cost_per_token))
         {
             models.insert(key, old);
+        }
+    }
+}
+
+/// Cached input prices from docs.z.ai, which LiteLLM lacks for the GLM-4.5 models,
+/// each after the input price it goes with.
+const GLM_4_5_CACHE_READ: [(&str, f64, f64); 5] = [
+    ("zai/glm-4.5", 6e-7, 1.1e-7),
+    ("zai/glm-4.5-air", 2e-7, 3e-8),
+    ("zai/glm-4.5-airx", 1.1e-6, 2.2e-7),
+    ("zai/glm-4.5-x", 2.2e-6, 4.5e-7),
+    ("zai/glm-4.5v", 6e-7, 1.1e-7),
+];
+
+/// Adds them until LiteLLM lists its own or changes the input price.
+fn add_glm_4_5_cache_read(models: &mut HashMap<String, ModelPricing>) {
+    for (key, input, cache_read) in GLM_4_5_CACHE_READ {
+        if let Some(row) = models
+            .get_mut(key)
+            .filter(|row| row.input_cost_per_token == Some(input))
+        {
+            row.cache_read_input_token_cost.get_or_insert(cache_read);
         }
     }
 }
@@ -729,11 +745,12 @@ impl PricingService {
     /// Vendored snapshot as a `PricingCache`. `fetched_at = 0` marks it stale so
     /// it is refreshed from the network at the next opportunity.
     fn snapshot_cache() -> PricingCache {
-        let models: HashMap<String, ModelPricing> = serde_json::from_str(PRICING_SNAPSHOT_JSON)
+        let mut models: HashMap<String, ModelPricing> = serde_json::from_str(PRICING_SNAPSHOT_JSON)
             .unwrap_or_else(|e| {
                 eprintln!("[toktrack] BUG: bundled pricing snapshot failed to parse: {e}");
                 HashMap::new()
             });
+        add_glm_4_5_cache_read(&mut models);
         PricingCache {
             fetched_at: 0,
             version: PRICING_CACHE_VERSION,
@@ -825,6 +842,7 @@ impl PricingService {
     /// Completes a table as LiteLLM publishes it.
     fn downloaded_cache(mut models: HashMap<String, ModelPricing>) -> PricingCache {
         Self::restore_from_snapshot(&mut models);
+        add_glm_4_5_cache_read(&mut models);
         resolve_aliases(&mut models);
 
         let fetched_at = SystemTime::now()
@@ -993,8 +1011,8 @@ impl PricingService {
             };
             let rank = (name.len(), std::cmp::Reverse(key.len()));
             let found = if FULL_NAME_VENDORS.iter().any(|v| key_lower.starts_with(v)) {
-                // These vendors discount cached input. Where the table lacks that
-                // price, agent usage would come out several times too high.
+                // These vendors discount cached input, which is most of what an agent
+                // uses. Without that price the cost would be far off.
                 pricing.cache_read_input_token_cost.is_some()
                     && lower.rsplit('/').next() == Some(&super::normalize_model_name(name))
             } else {
@@ -3118,7 +3136,7 @@ web_search_per_request = 0.01
                 ("fast".to_string(), 6.0),
                 ("us".to_string(), 9.0),
             ])),
-            ..priced(9.0, 9.0)
+            ..priced(1.0, 9.0)
         };
         let mut models = table(&[("claude-a", current), ("claude-b", priced(1.0, 2.0))]);
         restore_retired(
@@ -3129,7 +3147,7 @@ web_search_per_request = 0.01
         for key in ["claude-a", "claude-b"] {
             assert_eq!(models[key].input_cost_per_token_above_200k_tokens, None);
             assert_eq!(models[key].cache_read_input_token_cost, None);
-            assert_eq!(models[key].input_cost_per_token, Some(1.0));
+            assert_eq!(models[key].output_cost_per_token, Some(2.0));
         }
         assert_eq!(
             models["claude-a"].provider_specific_entry,
@@ -3145,44 +3163,17 @@ web_search_per_request = 0.01
     }
 
     #[test]
-    fn test_restore_retired_fills_a_missing_cache_read_price() {
-        let with_cache_read = |input, rate| ModelPricing {
-            cache_read_input_token_cost: Some(rate),
-            ..priced(input, 2.0)
-        };
-        let mut models = table(&[
-            ("zai/glm-a", priced(1.0, 2.0)),
-            ("zai/glm-b", with_cache_read(1.0, 0.3)),
-            ("zai/glm-c", priced(5.0, 2.0)),
-        ]);
-        let old = with_cache_read(1.0, 0.1);
-        restore_retired(
-            &mut models,
-            table(&[
-                ("zai/glm-a", old.clone()),
-                ("zai/glm-b", old.clone()),
-                ("zai/glm-c", old),
-            ]),
-        );
-
-        let rate = |key: &str| models[key].cache_read_input_token_cost;
-        assert_eq!(rate("zai/glm-a"), Some(0.1));
-        assert_eq!(rate("zai/glm-b"), Some(0.3), "LiteLLM's own price wins");
-        assert_eq!(rate("zai/glm-c"), None, "the vendor changed its prices");
-    }
-
-    /// LiteLLM lists these without a cached input price. The snapshot has the one
-    /// from docs.z.ai.
-    #[test]
-    fn test_glm_4_5_models_have_their_cached_input_price() {
-        let downloaded = table(&[
-            ("zai/glm-4.5", priced(6e-7, 2.2e-6)),
-            ("zai/glm-4.5-air", priced(2e-7, 1.1e-6)),
-            ("zai/glm-4.5-airx", priced(1.1e-6, 4.5e-6)),
-            ("zai/glm-4.5-flash", priced(0.0, 0.0)),
-            ("zai/glm-4.5-x", priced(2.2e-6, 8.9e-6)),
-            ("zai/glm-4.5v", priced(6e-7, 1.8e-6)),
-        ]);
+    fn test_glm_4_5_gets_the_cached_input_price_litellm_lacks() {
+        let downloaded: HashMap<String, ModelPricing> = serde_json::from_str(
+            r#"{
+                "zai/glm-4.5": { "input_cost_per_token": 6e-07, "output_cost_per_token": 2.2e-06 },
+                "zai/glm-4.5-air": { "input_cost_per_token": 2e-07, "output_cost_per_token": 1.1e-06 },
+                "zai/glm-4.5-airx": { "input_cost_per_token": 1.1e-06, "output_cost_per_token": 4.5e-06 },
+                "zai/glm-4.5-x": { "input_cost_per_token": 2.2e-06, "output_cost_per_token": 8.9e-06 },
+                "zai/glm-4.5v": { "input_cost_per_token": 6e-07, "output_cost_per_token": 1.8e-06 }
+            }"#,
+        )
+        .unwrap();
         let cache = PricingService::downloaded_cache(downloaded);
         let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
         for (model, per_million) in [
@@ -3190,7 +3181,6 @@ web_search_per_request = 0.01
             ("GLM-4.5-Air", 0.03),
             ("zai/glm-4.5-air", 0.03),
             ("glm-4.5-airx", 0.22),
-            ("glm-4.5-flash", 0.0),
             ("glm-4.5-x", 0.45),
             ("glm-4.5v", 0.11),
         ] {
@@ -3200,6 +3190,35 @@ web_search_per_request = 0.01
                 .unwrap_or_else(|| panic!("{model} has no cached input price"));
             assert!((rate * 1e6 - per_million).abs() < 1e-9, "{model}: {rate}");
         }
+
+        let bundled = PricingService::snapshot_cache().models;
+        for (key, input, _) in GLM_4_5_CACHE_READ {
+            let row = &bundled[key];
+            assert!(
+                row.cache_read_input_token_cost.is_some()
+                    || row.input_cost_per_token != Some(input),
+                "{key} in the bundled table"
+            );
+        }
+    }
+
+    #[test]
+    fn test_glm_4_5_cached_input_price_yields_to_litellm() {
+        let mut models = table(&[
+            (
+                "zai/glm-4.5",
+                ModelPricing {
+                    cache_read_input_token_cost: Some(9e-8),
+                    ..priced(6e-7, 2.2e-6)
+                },
+            ),
+            ("zai/glm-4.5-air", priced(1e-7, 1.1e-6)),
+        ]);
+        add_glm_4_5_cache_read(&mut models);
+
+        let rate = |key: &str| models[key].cache_read_input_token_cost;
+        assert_eq!(rate("zai/glm-4.5"), Some(9e-8), "LiteLLM has its own");
+        assert_eq!(rate("zai/glm-4.5-air"), None, "the input price changed");
     }
 
     #[test]
