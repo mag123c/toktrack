@@ -92,7 +92,7 @@ trait CLIParser: Send + Sync {
 ## Cache (~/.toktrack/)
 ```
 cache/
-├── {cli}_daily.json  # DailySummary cache (recomputes dates with new entries)
+├── {cli}_daily.json  # DailySummary cache (recomputes dates with new entries; days past `CLIParser::log_retention_days` never shrink)
 └── pricing.json      # LiteLLM 1h TTL
 ```
 
