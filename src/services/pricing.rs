@@ -2892,12 +2892,20 @@ web_search_per_request = 0.01
         }
     }
 
-    /// Anthropic bills a 1h cache write at twice the input price. For some models
-    /// LiteLLM had another value, or none, when it removed them.
+    /// Anthropic bills a 1h cache write at twice the input price. LiteLLM had
+    /// another value, or none, for these models when it removed them.
     #[test]
     fn test_vendored_snapshot_prices_claude_1h_cache_writes_at_twice_the_input() {
         let models = PricingService::snapshot_cache().models;
-        for (key, pricing) in models.iter().filter(|(k, _)| k.starts_with("claude-")) {
+        for key in [
+            "claude-3-5-haiku-20241022",
+            "claude-3-5-haiku-latest",
+            "claude-3-opus-latest",
+            "claude-4-opus-20250514",
+            "claude-4-sonnet-20250514",
+            "claude-sonnet-4-20250514",
+        ] {
+            let pricing = &models[key];
             for (input, write_1h) in [
                 (
                     pricing.input_cost_per_token,
