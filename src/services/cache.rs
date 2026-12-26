@@ -1234,13 +1234,18 @@ mod tests {
         assert!(!service.is_version_current("opencode"));
     }
 
-    /// Cache one day holding `cached` input tokens, recompute it from an entry
-    /// holding `recomputed`, and return the day's resulting input tokens.
-    fn recompute_day(age_days: i64, retention: Option<i64>, cached: u64, recomputed: u64) -> u64 {
+    /// Cache one day from the `cached` (input tokens, cost), recompute it from
+    /// `recomputed`, and return the resulting summary of the day.
+    fn recompute_summary(
+        age_days: i64,
+        retention: Option<i64>,
+        cached: (u64, Option<f64>),
+        recomputed: (u64, Option<f64>),
+    ) -> DailySummary {
         let (service, _temp) = create_test_service();
         let date = Local::now().date_naive() - chrono::Duration::days(age_days);
-        let entry = |input| {
-            let mut e = make_entry(2024, 1, 1, Some("claude"), input, 1, None);
+        let entry = |(input, cost)| {
+            let mut e = make_entry(2024, 1, 1, Some("claude"), input, 1, cost);
             e.timestamp = Local
                 .from_local_datetime(&date.and_hms_opt(12, 0, 0).unwrap())
                 .unwrap()
@@ -1248,11 +1253,17 @@ mod tests {
             e
         };
         service.load_or_compute("s", &[entry(cached)]).unwrap();
-        let (result, _) = service
+        let (mut result, _) = service
             .load_or_compute_with_staleness("s", &[entry(recomputed)], false, retention)
             .unwrap();
         assert_eq!(result.len(), 1);
-        result[0].total_input_tokens
+        result.remove(0)
+    }
+
+    /// The day's input tokens after [`recompute_summary`].
+    fn recompute_day(age_days: i64, retention: Option<i64>, cached: u64, recomputed: u64) -> u64 {
+        recompute_summary(age_days, retention, (cached, None), (recomputed, None))
+            .total_input_tokens
     }
 
     #[test]
@@ -1290,5 +1301,13 @@ mod tests {
         assert_eq!(recompute_day(45, Some(30), 10, 1000), 1000);
         // Sources that never delete logs may lower any day.
         assert_eq!(recompute_day(45, None, 1000, 10), 10);
+    }
+
+    #[test]
+    fn test_corrected_price_reaches_an_old_day_with_the_same_tokens() {
+        for cost in [2.5, 0.5] {
+            let day = recompute_summary(45, Some(30), (1000, Some(1.0)), (1000, Some(cost)));
+            assert_eq!(day.total_cost_usd, cost);
+        }
     }
 }
