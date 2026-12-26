@@ -5,6 +5,7 @@
 //! falls back to token-based calculation otherwise.
 
 use crate::types::{Result, ToktrackError, UsageEntry};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -28,7 +29,7 @@ const CACHE_TTL_SECS: i64 = 3600;
 
 /// Bump when a `ModelPricing` field or the way the table is filled changes, so a
 /// cache written by another build is refetched instead of reused.
-const PRICING_CACHE_VERSION: u32 = 2;
+const PRICING_CACHE_VERSION: u32 = 3;
 
 /// HTTP request timeout in seconds
 const REQUEST_TIMEOUT_SECS: u64 = 10;
@@ -142,6 +143,14 @@ pub struct ModelPricing {
         skip_serializing_if = "Option::is_none"
     )]
     pub tiered_pricing: Option<Vec<PriceTier>>,
+    /// LiteLLM's dated price changes, kept as written: a `null` member removes
+    /// a rate, and an odd element must not fail the whole table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_pricing: Option<serde_json::Value>,
+    /// The whole row in force from each date of `scheduled_pricing`, earliest
+    /// first. Filled by `apply_schedule`.
+    #[serde(skip)]
+    dated: Vec<(DateTime<Utc>, ModelPricing)>,
 }
 
 /// One element of LiteLLM's `tiered_pricing`, covering prompts of
@@ -202,6 +211,52 @@ impl ModelPricing {
                 .as_ref()
                 .and_then(SearchContextCost::per_query_cost)
                 .is_some()
+    }
+
+    /// Builds the row in force from each `scheduled_pricing` date. LiteLLM
+    /// applies these against the current time and leaves the row's own prices
+    /// as they were; here each entry is priced by its own time.
+    fn apply_schedule(&mut self) {
+        let Some(serde_json::Value::Array(changes)) = &self.scheduled_pricing else {
+            return;
+        };
+        let mut changes: Vec<_> = changes
+            .iter()
+            .filter_map(|change| {
+                let change = change.as_object()?;
+                let date = change.get("effective_at")?.as_str()?;
+                Some((DateTime::parse_from_rfc3339(date).ok()?.to_utc(), change))
+            })
+            .collect();
+        changes.sort_by_key(|&(from, _)| from);
+
+        let mut base = self.clone();
+        base.scheduled_pricing = None;
+        let Ok(serde_json::Value::Object(mut row)) = serde_json::to_value(base) else {
+            return;
+        };
+        let mut dated = Vec::with_capacity(changes.len());
+        for (from, change) in changes {
+            let mut changed = row.clone();
+            changed.extend(change.clone());
+            changed.remove("scheduled_pricing");
+            // A change with an unreadable rate is skipped, not carried forward.
+            let value = serde_json::Value::Object(changed.clone());
+            if let Ok(pricing) = serde_json::from_value(value) {
+                dated.push((from, pricing));
+                row = changed;
+            }
+        }
+        self.dated = dated;
+    }
+
+    /// The row in force at `when`, with the scheduled changes due by then.
+    fn at(&self, when: DateTime<Utc>) -> &ModelPricing {
+        self.dated
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= when)
+            .map_or(self, |(_, pricing)| pricing)
     }
 
     /// Rates for a request whose prompt (input, cache reads and cache writes) is
@@ -501,10 +556,14 @@ impl PricingService {
     }
 
     fn from_parts(
-        cache: PricingCache,
+        mut cache: PricingCache,
         cache_path: PathBuf,
         custom: Option<CustomPricingConfig>,
     ) -> Self {
+        cache
+            .models
+            .values_mut()
+            .for_each(ModelPricing::apply_schedule);
         Self {
             cache,
             cache_path,
@@ -719,7 +778,7 @@ impl PricingService {
         };
 
         let custom = self.get_custom_pricing(model);
-        let litellm = self.get_pricing(model);
+        let litellm = self.get_pricing(model).map(|p| p.at(entry.timestamp));
 
         let pricing = match (&custom, litellm) {
             (Some(c), _) => c,
@@ -865,8 +924,8 @@ impl PricingService {
         let cache = Self::fetch_pricing()
             .map_err(|e| ToktrackError::Pricing(format!("Refresh failed: {}", e)))?;
         let _ = Self::save_cache(&self.cache_path, &cache);
-        self.cache = cache;
-        self.scanned_keys = Mutex::default();
+        let cache_path = std::mem::take(&mut self.cache_path);
+        *self = Self::from_parts(cache, cache_path, self.custom.take());
         Ok(())
     }
 
@@ -3296,5 +3355,155 @@ web_search_per_request = 0.01
         entry.source = Some("codex".into());
         entry.fast_speed = true;
         assert_cost(&service, &entry, 2.5 * 1_000.0 * 4e-06);
+    }
+
+    fn entry_at(model: &str, timestamp: &str, input: u64, output: u64) -> UsageEntry {
+        let mut entry = make_entry(Some(model), input, output, 0, 0, None);
+        entry.timestamp = timestamp.parse().unwrap();
+        entry
+    }
+
+    const SCHEDULED: &str = r#"{
+        "flash": {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 4e-06,
+            "cache_read_input_token_cost": 1e-07,
+            "scheduled_pricing": [
+                {"effective_at": "2027-01-01T08:00:00Z", "input_cost_per_token": 2e-06, "output_cost_per_token": 8e-06, "input_cost_per_token_batches": 1e-06, "source": "https://example.com"}
+            ]
+        }
+    }"#;
+
+    #[test]
+    fn test_scheduled_price_applies_from_its_date() {
+        let service = service_from_json(SCHEDULED);
+        for (timestamp, expected) in [
+            ("2027-01-01T07:59:59Z", 1_000.0 * 1e-06 + 100.0 * 4e-06),
+            ("2027-01-01T08:00:00Z", 1_000.0 * 2e-06 + 100.0 * 8e-06),
+            ("2027-06-01T00:00:00Z", 1_000.0 * 2e-06 + 100.0 * 8e-06),
+        ] {
+            assert_cost(
+                &service,
+                &entry_at("flash", timestamp, 1_000, 100),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn test_scheduled_price_keeps_the_rates_it_does_not_list() {
+        let service = service_from_json(SCHEDULED);
+        let mut entry = entry_at("flash", "2027-02-01T00:00:00Z", 1_000, 0);
+        entry.cache_read_tokens = 500;
+        assert_cost(&service, &entry, 1_000.0 * 2e-06 + 500.0 * 1e-07);
+    }
+
+    #[test]
+    fn test_scheduled_prices_apply_in_date_order() {
+        let service = service_from_json(
+            r#"{
+                "flash": {
+                    "input_cost_per_token": 1e-06,
+                    "output_cost_per_token": 4e-06,
+                    "scheduled_pricing": [
+                        {"effective_at": "2027-03-01T00:00:00Z", "input_cost_per_token": 3e-06},
+                        {"effective_at": "2027-01-01T00:00:00Z", "input_cost_per_token": 2e-06, "output_cost_per_token": 8e-06}
+                    ]
+                }
+            }"#,
+        );
+        for (timestamp, expected) in [
+            ("2027-02-01T00:00:00Z", 1_000.0 * 2e-06 + 100.0 * 8e-06),
+            ("2027-04-01T00:00:00Z", 1_000.0 * 3e-06 + 100.0 * 8e-06),
+        ] {
+            assert_cost(
+                &service,
+                &entry_at("flash", timestamp, 1_000, 100),
+                expected,
+            );
+        }
+    }
+
+    const SCHEDULED_REMOVAL: &str = r#"{
+        "pro": {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 4e-06,
+            "input_cost_per_token_above_200k_tokens": 2e-06,
+            "scheduled_pricing": [
+                {"effective_at": "2027-01-01T00:00:00Z", "input_cost_per_token_above_200k_tokens": null}
+            ]
+        }
+    }"#;
+
+    #[test]
+    fn test_scheduled_null_removes_a_rate() {
+        let service = service_from_json(SCHEDULED_REMOVAL);
+        let before = entry_at("pro", "2026-12-31T23:59:59Z", 300_000, 0);
+        assert_cost(&service, &before, 300_000.0 * 2e-06);
+        let after = entry_at("pro", "2027-01-01T00:00:00Z", 300_000, 0);
+        assert_cost(&service, &after, 300_000.0 * 1e-06);
+    }
+
+    #[test]
+    fn test_malformed_schedule_does_not_break_the_table() {
+        let service = service_from_json(
+            r#"{
+                "not-a-list": { "input_cost_per_token": 1e-06, "scheduled_pricing": "soon" },
+                "odd-elements": { "input_cost_per_token": 1e-06, "scheduled_pricing": [
+                    null, 3, "2027-01-01T00:00:00Z", [],
+                    {"effective_at": "2027-01-01", "input_cost_per_token": 9e-06},
+                    {"effective_at": 1, "input_cost_per_token": 9e-06},
+                    {"input_cost_per_token": 9e-06}
+                ] },
+                "odd-rate": { "input_cost_per_token": 1e-06, "scheduled_pricing": [
+                    {"effective_at": "2027-01-01T00:00:00Z", "input_cost_per_token": "free"}
+                ] },
+                "odd-then-good": { "input_cost_per_token": 1e-06, "scheduled_pricing": [
+                    {"effective_at": "2027-01-01T00:00:00Z", "input_cost_per_token": "free"},
+                    {"effective_at": "2027-02-01T00:00:00Z", "input_cost_per_token": 2e-06}
+                ] }
+            }"#,
+        );
+        for model in ["not-a-list", "odd-elements", "odd-rate"] {
+            let entry = entry_at(model, "2027-06-01T00:00:00Z", 1_000, 0);
+            assert_cost(&service, &entry, 1_000.0 * 1e-06);
+        }
+        let entry = entry_at("odd-then-good", "2027-06-01T00:00:00Z", 1_000, 0);
+        assert_cost(&service, &entry, 1_000.0 * 2e-06);
+    }
+
+    #[test]
+    fn test_schedule_survives_serialization() {
+        // The trimmed snapshot and the disk cache are written from the struct.
+        let written = serde_json::to_string(&service_from_json(SCHEDULED_REMOVAL).cache).unwrap();
+        let reloaded: PricingCache = serde_json::from_str(&written).unwrap();
+        let service = PricingService::from_parts(reloaded, PathBuf::from("/dev/null"), None);
+        let entry = entry_at("pro", "2027-02-01T00:00:00Z", 300_000, 0);
+        assert_cost(&service, &entry, 300_000.0 * 1e-06);
+    }
+
+    #[test]
+    fn test_custom_pricing_takes_the_fast_multiplier_in_force_at_the_entry() {
+        let config: CustomPricingConfig =
+            toml::from_str("[models.\"gpt-test\"]\ninput = 1.0\n").unwrap();
+        let service = service_from_json(
+            r#"{
+                "gpt-test": {
+                    "input_cost_per_token": 2e-06,
+                    "input_cost_per_token_priority": 4e-06,
+                    "scheduled_pricing": [
+                        {"effective_at": "2027-03-01T00:00:00Z", "input_cost_per_token_priority": 1.2e-05}
+                    ]
+                }
+            }"#,
+        )
+        .with_custom_pricing(Some(config));
+        for (timestamp, multiplier) in
+            [("2027-02-28T23:59:59Z", 2.0), ("2027-03-01T00:00:00Z", 6.0)]
+        {
+            let mut entry = entry_at("gpt-test", timestamp, 1_000, 0);
+            entry.fast_speed = true;
+            assert_cost(&service, &entry, multiplier * 1_000.0 * 1e-06);
+        }
     }
 }
