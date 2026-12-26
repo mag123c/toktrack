@@ -17,13 +17,18 @@ const LITELLM_PRICING_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 
 /// Vendored offline pricing fallback (trimmed LiteLLM snapshot — only the fields
-/// `ModelPricing` reads). Used when there is no live fetch and no on-disk cache,
-/// so first-run-offline still prices instead of reporting $0. Regenerate by
-/// trimming `model_prices_and_context_window.json` to `ModelPricing`'s fields.
+/// `ModelPricing` reads, plus the last listed price of retired models). Used when
+/// there is no live fetch and no on-disk cache, so first-run-offline still prices
+/// instead of reporting $0, and to complete the live table. Regenerate with the
+/// `gen_pricing_snapshot` tool.
 const PRICING_SNAPSHOT_JSON: &str = include_str!("../../assets/pricing_snapshot.json");
 
 /// Cache TTL in seconds (1 hour)
 const CACHE_TTL_SECS: i64 = 3600;
+
+/// Bump when a `ModelPricing` field or the way the table is filled changes, so a
+/// cache written by another build is refetched instead of reused.
+const PRICING_CACHE_VERSION: u32 = 1;
 
 /// HTTP request timeout in seconds
 const REQUEST_TIMEOUT_SECS: u64 = 10;
@@ -52,6 +57,10 @@ impl SearchContextCost {
 /// Pricing information for a model
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModelPricing {
+    /// Set on rows that hold nothing but a pointer to another row. Read by
+    /// `resolve_aliases`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +166,9 @@ where
 pub struct PricingCache {
     /// Unix timestamp when the cache was fetched
     pub fetched_at: i64,
+    /// `PRICING_CACHE_VERSION` of the build that wrote the cache
+    #[serde(default)]
+    pub version: u32,
     /// Model pricing data
     pub models: HashMap<String, ModelPricing>,
 }
@@ -168,8 +180,80 @@ impl PricingCache {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        now - self.fetched_at > CACHE_TTL_SECS
+        self.version != PRICING_CACHE_VERSION || now - self.fetched_at > CACHE_TTL_SECS
     }
+}
+
+/// Vendors listed only under their own prefix, with the family that is theirs:
+/// Alibaba, for one, also resells other vendors' models under `dashscope/`.
+const VENDOR_PREFIXES: [(&str, &str); 6] = [
+    ("gemini/", ""),
+    ("xai/", "grok"),
+    ("dashscope/", "qwen"),
+    ("zai/", "glm"),
+    ("moonshot/", "kimi"),
+    ("minimax/", "minimax"),
+];
+
+/// LiteLLM lacks many variants of these vendors' models (`glm-5.3-flashx`), and
+/// a variant often costs more than the base model, so only full names match.
+const FULL_NAME_VENDORS: [&str; 3] = ["zai/", "moonshot/", "minimax/"];
+
+/// Model name behind a table key, or `None` for a third-party listing.
+pub fn first_party_name(key: &str) -> Option<&str> {
+    let name = VENDOR_PREFIXES
+        .iter()
+        .find_map(|(prefix, family)| {
+            key.strip_prefix(prefix).filter(|name| {
+                name.get(..family.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(family))
+            })
+        })
+        .unwrap_or(key);
+    (!name.contains('/')).then_some(name)
+}
+
+/// LiteLLM deletes retired models, which would reprice their old usage at $0.
+/// Fills them back in from `previous`. An entry still listed only regains its
+/// `fast` multiplier: other removed rates can be real price cuts.
+pub fn restore_retired(
+    models: &mut HashMap<String, ModelPricing>,
+    previous: HashMap<String, ModelPricing>,
+) {
+    let is_rate = |rate: Option<f64>| rate.is_some_and(|r| r > 0.0);
+    for (key, old) in previous {
+        if let Some(current) = models.get_mut(&key) {
+            if let Some(&fast) = old
+                .provider_specific_entry
+                .iter()
+                .find_map(|m| m.get("fast"))
+            {
+                current
+                    .provider_specific_entry
+                    .get_or_insert_with(HashMap::new)
+                    .entry("fast".to_string())
+                    .or_insert(fast);
+            }
+        } else if first_party_name(&key).is_some()
+            && is_rate(old.input_cost_per_token)
+            && is_rate(old.output_cost_per_token)
+        {
+            models.insert(key, old);
+        }
+    }
+}
+
+/// LiteLLM lists names such as `gpt-sol-latest` only as a pointer to the model
+/// they stand for. Gives them that model's prices.
+pub fn resolve_aliases(models: &mut HashMap<String, ModelPricing>) {
+    let resolved: Vec<_> = models
+        .iter()
+        .filter_map(|(name, row)| {
+            let target = models.get(row.alias_of.as_ref()?)?;
+            Some((name.clone(), target.clone()))
+        })
+        .collect();
+    models.extend(resolved);
 }
 
 /// Resolve the single active tiered breakpoint for a token kind. A model
@@ -319,26 +403,7 @@ impl PricingService {
     /// Falls back to the vendored snapshot when the cache is unreadable and the
     /// network is unavailable, so it returns None only if the home dir can't be found.
     pub fn from_cache_only() -> Option<Self> {
-        let cache_path = Self::default_cache_path().ok()?;
-        let custom = Self::load_custom_pricing();
-
-        let cache = match Self::load_cache(&cache_path) {
-            Ok(cache) if !cache.is_expired() => cache,
-            stale => match Self::fetch_pricing() {
-                Ok(fresh) => {
-                    let _ = Self::save_cache(&cache_path, &fresh);
-                    fresh
-                }
-                Err(_) => stale.unwrap_or_else(|_| {
-                    eprintln!(
-                        "[toktrack] Warning: pricing cache unreadable and fetch failed; \
-                         using bundled offline snapshot (costs may be stale)"
-                    );
-                    Self::snapshot_cache()
-                }),
-            },
-        };
-        Some(Self::from_parts(cache, cache_path, custom))
+        Self::with_cache_path(Self::default_cache_path().ok()?).ok()
     }
 
     /// Cache-only constructor with custom path (for testing)
@@ -395,6 +460,7 @@ impl PricingService {
         let to_per_token = |v: Option<f64>| v.map(|x| x / 1_000_000.0);
 
         Some(ModelPricing {
+            alias_of: None,
             input_cost_per_token: to_per_token(custom_model.input),
             output_cost_per_token: to_per_token(custom_model.output),
             cache_creation_input_token_cost: to_per_token(custom_model.cache_creation),
@@ -437,38 +503,53 @@ impl PricingService {
             });
         PricingCache {
             fetched_at: 0,
+            version: PRICING_CACHE_VERSION,
             models,
         }
     }
 
     /// Load cache from disk or fetch fresh data
     fn load_or_fetch_cache(cache_path: &PathBuf) -> Result<PricingCache> {
-        if let Ok(cache) = Self::load_cache(cache_path) {
-            if !cache.is_expired() {
-                return Ok(cache);
-            }
-            if let Ok(fresh_cache) = Self::fetch_pricing() {
-                let _ = Self::save_cache(cache_path, &fresh_cache);
-                return Ok(fresh_cache);
-            }
-            return Ok(cache);
-        }
-
-        // No cache exists: fetch, else fall back to the vendored snapshot so we
-        // never report $0 pricing offline.
+        let stale = match Self::load_cache(cache_path) {
+            Ok(cache) if !cache.is_expired() => return Ok(cache),
+            loaded => loaded.ok(),
+        };
         match Self::fetch_pricing() {
-            Ok(cache) => {
-                let _ = Self::save_cache(cache_path, &cache);
-                Ok(cache)
+            Ok(fresh) => {
+                let _ = Self::save_cache(cache_path, &fresh);
+                Ok(fresh)
             }
-            Err(_) => {
+            Err(_) => Ok(Self::offline_cache(stale)),
+        }
+    }
+
+    /// Table to price with when the fetch failed. Its costs are cached per day, so
+    /// another version's table only adds models the snapshot does not have.
+    fn offline_cache(stale: Option<PricingCache>) -> PricingCache {
+        match stale {
+            Some(mut cache) if cache.version == PRICING_CACHE_VERSION => {
+                Self::restore_from_snapshot(&mut cache.models);
+                cache
+            }
+            Some(other) => {
+                let mut cache = Self::snapshot_cache();
+                for (key, pricing) in other.models {
+                    cache.models.entry(key).or_insert(pricing);
+                }
+                cache
+            }
+            None => {
                 eprintln!(
-                    "[toktrack] Warning: no cached pricing and fetch failed; \
+                    "[toktrack] Warning: no usable cached pricing and fetch failed; \
                      using bundled offline snapshot (costs may be stale)"
                 );
-                Ok(Self::snapshot_cache())
+                Self::snapshot_cache()
             }
         }
+    }
+
+    fn restore_from_snapshot(models: &mut HashMap<String, ModelPricing>) {
+        restore_retired(models, Self::snapshot_cache().models);
     }
 
     /// Load cache from disk
@@ -502,16 +583,27 @@ impl PricingService {
             .send()
             .map_err(|e| format!("HTTP request failed: {}", e))?;
 
-        let models: HashMap<String, ModelPricing> = response
+        let models = response
             .json()
             .map_err(|e| format!("JSON parse error: {}", e))?;
+        Ok(Self::downloaded_cache(models))
+    }
+
+    /// Completes a table as LiteLLM publishes it.
+    fn downloaded_cache(mut models: HashMap<String, ModelPricing>) -> PricingCache {
+        Self::restore_from_snapshot(&mut models);
+        resolve_aliases(&mut models);
 
         let fetched_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        Ok(PricingCache { fetched_at, models })
+        PricingCache {
+            fetched_at,
+            version: PRICING_CACHE_VERSION,
+            models,
+        }
     }
 
     /// Get cost, using pre-calculated cost_usd if available (auto mode)
@@ -722,22 +814,26 @@ impl PricingService {
         // There a following digit rejects the match: `fable-5-20260101` is not `fable-5-2`.
         let written = model.to_lowercase();
         // Ranked by (matched name length, shorter raw key) so the longest match
-        // wins and, on a tie, the unprefixed key beats its `gemini/` twin.
+        // wins and, on a tie, the unprefixed key beats its prefixed twin.
         let mut best: Option<((usize, std::cmp::Reverse<usize>), &String)> = None;
-        for key in self.cache.models.keys() {
+        for (key, pricing) in &self.cache.models {
             let key_lower = key.to_lowercase();
-            // Skip provider-prefixed keys (azure/, openrouter/, etc.), except
-            // Google's first-party `gemini/` keys: LiteLLM lists newer Gemini
-            // models (e.g. `gemini/gemini-4-neon`) only under that prefix.
-            let name = key_lower.strip_prefix("gemini/").unwrap_or(&key_lower);
-            if name.contains('/') {
+            // Third-party listings (azure/, openrouter/, etc.) are skipped.
+            let Some(name) = first_party_name(&key_lower) else {
                 continue;
-            }
+            };
             let rank = (name.len(), std::cmp::Reverse(key.len()));
-            let found = lower.contains(name)
-                || written.match_indices(name).any(|(at, _)| {
-                    !written[at + name.len()..].starts_with(|c: char| c.is_ascii_digit())
-                });
+            let found = if FULL_NAME_VENDORS.iter().any(|v| key_lower.starts_with(v)) {
+                // These vendors discount cached input. Where LiteLLM lacks that price,
+                // agent usage would come out several times too high.
+                pricing.cache_read_input_token_cost.is_some()
+                    && lower.rsplit('/').next() == Some(&super::normalize_model_name(name))
+            } else {
+                lower.contains(name)
+                    || written.match_indices(name).any(|(at, _)| {
+                        !written[at + name.len()..].starts_with(|c: char| c.is_ascii_digit())
+                    })
+            };
             if !name.is_empty() && found && best.is_none_or(|(r, _)| rank > r) {
                 best = Some((rank, key));
             }
@@ -819,6 +915,7 @@ mod tests {
             .as_secs() as i64;
         let cache = PricingCache {
             fetched_at: now,
+            version: PRICING_CACHE_VERSION,
             models,
         };
         let content = serde_json::to_string_pretty(&cache).unwrap();
@@ -936,6 +1033,7 @@ mod tests {
 
         let cache = PricingCache {
             fetched_at: now,
+            version: PRICING_CACHE_VERSION,
             models,
         };
 
@@ -1137,6 +1235,7 @@ mod tests {
 
         let cache = PricingCache {
             fetched_at: now,
+            version: PRICING_CACHE_VERSION,
             models,
         };
 
@@ -1189,6 +1288,7 @@ mod tests {
                     key.to_string(),
                     ModelPricing {
                         input_cost_per_token: Some(*rate),
+                        cache_read_input_token_cost: Some(rate / 10.0),
                         ..Default::default()
                     },
                 )
@@ -1197,6 +1297,7 @@ mod tests {
         PricingService::from_parts(
             PricingCache {
                 fetched_at: 0,
+                version: PRICING_CACHE_VERSION,
                 models,
             },
             PathBuf::from("/dev/null"),
@@ -1254,6 +1355,7 @@ mod tests {
 
         let cache = PricingCache {
             fetched_at: old_timestamp,
+            version: PRICING_CACHE_VERSION,
             models: HashMap::new(),
         };
 
@@ -1270,6 +1372,7 @@ mod tests {
 
         let cache = PricingCache {
             fetched_at: recent_timestamp,
+            version: PRICING_CACHE_VERSION,
             models: HashMap::new(),
         };
 
@@ -1293,6 +1396,7 @@ mod tests {
 
         let cache = PricingCache {
             fetched_at: 12345,
+            version: PRICING_CACHE_VERSION,
             models,
         };
 
@@ -1311,63 +1415,62 @@ mod tests {
         assert_eq!(service.model_count(), 5);
     }
 
-    /// Guards the reason `GrokParser` sets `cost_usd` itself instead of relying
-    /// on this table: LiteLLM ships Grok only under provider-prefixed keys, and
-    /// `get_pricing`'s substring fallback deliberately skips keys containing
-    /// `/`, so a bare `grok-4.6` resolves to nothing and would be priced at $0.
-    /// If LiteLLM ever adds a bare key, this fails and the parser could go back to
-    /// the pricing table — except for the per-call tier split, which it still cannot
-    /// reproduce.
     #[test]
-    fn test_bare_grok_id_is_unreachable_in_pricing_table() {
-        let cache = PricingService::snapshot_cache();
-        let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
+    fn test_bare_qwen_and_grok_ids_resolve_to_their_vendors_keys() {
+        let service =
+            service_with_input_rates(&[("dashscope/qwen3.7-max", 1.0), ("xai/grok-4.6", 2.0)]);
+        assert_eq!(input_rate(&service, "qwen3.7-max"), Some(1.0));
+        assert_eq!(input_rate(&service, "grok-4.6"), Some(2.0));
+    }
 
-        // The provider-prefixed key exists and prices.
-        assert!(
-            service.get_pricing("xai/grok-4.6").is_some(),
-            "snapshot should carry xai/grok-4.6"
-        );
-        // The id Grok actually reports does not resolve, in either spelling.
-        assert!(
-            service.get_pricing("grok-4.6").is_none(),
-            "bare grok-4.6 unexpectedly resolved - recheck whether GrokParser still needs to set cost_usd from ticks"
-        );
-        assert!(
-            service.get_pricing("grok-4-6").is_none(),
-            "normalized grok-4-6 unexpectedly resolved - recheck whether GrokParser still needs to set cost_usd from ticks"
-        );
+    #[test]
+    fn test_glm_kimi_and_minimax_ids_match_by_their_full_name() {
+        let service = service_with_input_rates(&[
+            ("zai/glm-5", 1.0),
+            ("zai/glm-5.3-flash", 2.0),
+            ("moonshot/kimi-k2.7-code", 3.0),
+            ("minimax/MiniMax-M2", 4.0),
+        ]);
+        for (model, rate) in [
+            ("glm-5", Some(1.0)),
+            ("GLM-5.3-Flash", Some(2.0)),
+            ("z-ai/glm-5.3-flash", Some(2.0)),
+            ("z-ai/glm-5.3-flash-20260901", Some(2.0)),
+            ("glm-5-3-flash", Some(2.0)),
+            ("kimi-k2.7-code", Some(3.0)),
+            ("MiniMax-M2", Some(4.0)),
+            // Variants with their own price, which LiteLLM does not list.
+            ("glm-5-turbo", None),
+            ("glm-5.3-flashx", None),
+            ("kimi-k2.7-code-highspeed", None),
+            ("MiniMax-M2.7", None),
+        ] {
+            assert_eq!(input_rate(&service, model), rate, "{model}");
+        }
+    }
 
-        // ...which is why the table path would report $0.00 for a real entry.
-        let entry = UsageEntry {
-            timestamp: Utc::now(),
-            model: Some("grok-4.6".to_string()),
-            input_tokens: 21214,
-            output_tokens: 1841,
-            cache_read_tokens: 205824,
-            cache_creation_tokens: 0,
-            reasoning_tokens: 612,
-            cache_creation_5m_tokens: 0,
-            cache_creation_1h_tokens: 0,
-            web_search_requests: 0,
-            web_fetch_requests: 0,
-            reported_total_tokens: Some(229491),
-            cost_usd: None,
-            message_id: None,
-            request_id: None,
-            source: Some("grok".into()),
-            provider: Some("xai".into()),
-            project: None,
-            fast_speed: false,
-        };
-        assert_eq!(service.calculate_cost(&entry), 0.0);
+    #[test]
+    fn test_glm_kimi_and_minimax_rows_without_a_cache_read_price_are_not_used() {
+        for (cache_read, expected) in [(Some(0.03), Some(0.2)), (None, None)] {
+            let row = ModelPricing {
+                input_cost_per_token: Some(0.2),
+                cache_read_input_token_cost: cache_read,
+                ..Default::default()
+            };
+            let cache = PricingCache {
+                fetched_at: 0,
+                version: PRICING_CACHE_VERSION,
+                models: HashMap::from([("zai/glm-4.5-air".to_string(), row)]),
+            };
+            let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
+            assert_eq!(input_rate(&service, "glm-4.5-air"), expected);
+        }
+    }
 
-        // The parser-supplied figure is used instead, and is the exact amount.
-        let priced = UsageEntry {
-            cost_usd: Some(0.160058),
-            ..entry
-        };
-        assert!((service.get_or_calculate_cost(&priced) - 0.160058).abs() < 1e-9);
+    #[test]
+    fn test_resold_models_under_dashscope_are_not_first_party() {
+        let service = service_with_input_rates(&[("dashscope/glm-5.2", 1.0)]);
+        assert_eq!(input_rate(&service, "glm-5.2"), None);
     }
 
     #[test]
@@ -1417,6 +1520,7 @@ mod tests {
         models.insert("test-model".to_string(), ModelPricing::default());
         let cache = PricingCache {
             fetched_at: 0,
+            version: PRICING_CACHE_VERSION,
             models,
         };
         let content = serde_json::to_string_pretty(&cache).unwrap();
@@ -2737,6 +2841,323 @@ web_search_per_request = 0.01
             "A custom rate must not drop fast-mode billing: expected {}, got {}",
             expected,
             cost
+        );
+    }
+
+    fn priced(input: f64, output: f64) -> ModelPricing {
+        ModelPricing {
+            input_cost_per_token: Some(input),
+            output_cost_per_token: Some(output),
+            ..Default::default()
+        }
+    }
+
+    fn table(entries: &[(&str, ModelPricing)]) -> HashMap<String, ModelPricing> {
+        entries
+            .iter()
+            .map(|(key, pricing)| (key.to_string(), pricing.clone()))
+            .collect()
+    }
+
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[test]
+    fn test_vendored_snapshot_keeps_list_prices_of_retired_models() {
+        let models = PricingService::snapshot_cache().models;
+        for (key, input, output) in [
+            ("claude-opus-4-1-20250805", 15.0, 75.0),
+            ("claude-opus-4-20250514", 15.0, 75.0),
+            ("claude-sonnet-4-20250514", 3.0, 15.0),
+            ("claude-3-7-sonnet-20250219", 3.0, 15.0),
+            ("claude-3-5-haiku-latest", 0.8, 4.0),
+            ("gemini-3-pro-preview", 2.0, 12.0),
+            ("codex-mini-latest", 1.5, 6.0),
+            ("moonshot/kimi-k2-0905-preview", 0.6, 2.5),
+        ] {
+            let pricing = models.get(key).unwrap_or_else(|| panic!("{key} missing"));
+            let per_million = |rate: Option<f64>| rate.unwrap_or(0.0) * 1e6;
+            assert!(
+                (per_million(pricing.input_cost_per_token) - input).abs() < 1e-9,
+                "{key} input"
+            );
+            assert!(
+                (per_million(pricing.output_cost_per_token) - output).abs() < 1e-9,
+                "{key} output"
+            );
+        }
+    }
+
+    /// Anthropic bills a 1h cache write at twice the input price. LiteLLM had
+    /// another value, or none, for these models when it removed them.
+    #[test]
+    fn test_vendored_snapshot_prices_claude_1h_cache_writes_at_twice_the_input() {
+        let models = PricingService::snapshot_cache().models;
+        for key in [
+            "claude-3-5-haiku-20241022",
+            "claude-3-5-haiku-latest",
+            "claude-3-opus-latest",
+            "claude-4-opus-20250514",
+            "claude-4-sonnet-20250514",
+            "claude-sonnet-4-20250514",
+        ] {
+            let pricing = &models[key];
+            for (input, write_1h) in [
+                (
+                    pricing.input_cost_per_token,
+                    pricing.cache_creation_input_token_cost_above_1hr,
+                ),
+                (
+                    pricing.input_cost_per_token_above_200k_tokens,
+                    pricing.cache_creation_input_token_cost_above_1hr_above_200k_tokens,
+                ),
+            ] {
+                let (input, write_1h) = (input.unwrap_or(0.0), write_1h.unwrap_or(0.0));
+                assert!(
+                    (write_1h - 2.0 * input).abs() < 1e-12,
+                    "{key}: {write_1h} for an input price of {input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_vendored_snapshot_keeps_removed_fast_multipliers() {
+        let models = PricingService::snapshot_cache().models;
+        for (key, rate) in [
+            ("claude-opus-4-6", 6.0),
+            ("claude-opus-4-7", 6.0),
+            ("claude-opus-4-8", 2.0),
+        ] {
+            let fast = models[key]
+                .provider_specific_entry
+                .as_ref()
+                .and_then(|m| m.get("fast"));
+            assert_eq!(fast, Some(&rate), "{key}");
+        }
+    }
+
+    #[test]
+    fn test_first_party_name_strips_only_the_vendors_own_prefix() {
+        for (key, name) in [
+            ("claude-opus-5", Some("claude-opus-5")),
+            ("gemini/gemini-4-neon", Some("gemini-4-neon")),
+            ("gemini/gemma-3", Some("gemma-3")),
+            ("xai/grok-4.6", Some("grok-4.6")),
+            ("dashscope/qwen3.7-max", Some("qwen3.7-max")),
+            ("zai/glm-5.4", Some("glm-5.4")),
+            ("moonshot/kimi-k3", Some("kimi-k3")),
+            ("minimax/MiniMax-M3", Some("MiniMax-M3")),
+            ("minimax/speech-02-hd", None),
+            ("dashscope/glm-5.2", None),
+            ("dashscope/kimi-k2.7-code", None),
+            ("xai/other-model", None),
+            ("azure/gpt-5", None),
+            ("openrouter/google/gemini-4-neon", None),
+            ("gemini/vendor/model", None),
+        ] {
+            assert_eq!(first_party_name(key), name, "{key}");
+        }
+    }
+
+    #[test]
+    fn test_downloaded_table_is_completed() {
+        let downloaded: HashMap<String, ModelPricing> = serde_json::from_str(
+            r#"{
+                "gpt-current": { "input_cost_per_token": 1.0, "output_cost_per_token": 2.0 },
+                "gpt-latest": { "alias_of": "gpt-current" },
+                "xai/grok-current": { "input_cost_per_token": 3.0, "output_cost_per_token": 4.0 },
+                "xai/grok-latest": { "alias_of": "xai/grok-current" },
+                "claude-3-latest": { "alias_of": "claude-3-5-sonnet-20241022" },
+                "lost-latest": { "alias_of": "no-such-model" }
+            }"#,
+        )
+        .unwrap();
+
+        let cache = PricingService::downloaded_cache(downloaded);
+        assert!(!cache.is_expired());
+        let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
+
+        assert_eq!(input_rate(&service, "gpt-latest"), Some(1.0));
+        assert_eq!(input_rate(&service, "grok-latest"), Some(3.0));
+        // Retired models come from the vendored snapshot, also behind an alias.
+        assert_eq!(
+            input_rate(&service, "claude-3-5-sonnet-20241022"),
+            Some(3e-06)
+        );
+        assert_eq!(input_rate(&service, "claude-3-latest"), Some(3e-06));
+        assert_eq!(input_rate(&service, "lost-latest"), None);
+    }
+
+    #[test]
+    fn test_restore_retired_adds_missing_models_without_overwriting() {
+        let mut models = table(&[("claude-kept", priced(1.0, 2.0))]);
+        restore_retired(
+            &mut models,
+            table(&[
+                ("claude-kept", priced(9.0, 9.0)),
+                ("claude-retired", priced(3.0, 4.0)),
+                ("xai/grok-retired", priced(5.0, 6.0)),
+            ]),
+        );
+
+        assert_eq!(models.len(), 3);
+        assert_eq!(models["claude-kept"].input_cost_per_token, Some(1.0));
+        assert_eq!(models["claude-kept"].output_cost_per_token, Some(2.0));
+        assert_eq!(models["claude-retired"].input_cost_per_token, Some(3.0));
+        assert_eq!(models["xai/grok-retired"].output_cost_per_token, Some(6.0));
+    }
+
+    #[test]
+    fn test_restore_retired_skips_third_party_and_half_priced_keys() {
+        let mut models = HashMap::new();
+        restore_retired(
+            &mut models,
+            table(&[
+                ("azure/gpt-5", priced(1.0, 2.0)),
+                ("dashscope/glm-5.2", priced(1.0, 2.0)),
+                (
+                    "text-embedding",
+                    ModelPricing {
+                        input_cost_per_token: Some(1.0),
+                        ..Default::default()
+                    },
+                ),
+                ("free-output", priced(1.0, 0.0)),
+                ("free-input", priced(0.0, 1.0)),
+            ]),
+        );
+
+        assert!(models.is_empty(), "{:?}", models.keys());
+    }
+
+    #[test]
+    fn test_restore_retired_brings_back_fast_but_not_removed_tiers() {
+        let current = ModelPricing {
+            provider_specific_entry: Some(HashMap::from([("us".to_string(), 1.1)])),
+            ..priced(1.0, 2.0)
+        };
+        let old = ModelPricing {
+            input_cost_per_token_above_200k_tokens: Some(7.0),
+            cache_read_input_token_cost: Some(8.0),
+            provider_specific_entry: Some(HashMap::from([
+                ("fast".to_string(), 6.0),
+                ("us".to_string(), 9.0),
+            ])),
+            ..priced(9.0, 9.0)
+        };
+        let mut models = table(&[("claude-a", current), ("claude-b", priced(1.0, 2.0))]);
+        restore_retired(
+            &mut models,
+            table(&[("claude-a", old.clone()), ("claude-b", old)]),
+        );
+
+        for key in ["claude-a", "claude-b"] {
+            assert_eq!(models[key].input_cost_per_token_above_200k_tokens, None);
+            assert_eq!(models[key].cache_read_input_token_cost, None);
+            assert_eq!(models[key].input_cost_per_token, Some(1.0));
+        }
+        assert_eq!(
+            models["claude-a"].provider_specific_entry,
+            Some(HashMap::from([
+                ("us".to_string(), 1.1),
+                ("fast".to_string(), 6.0)
+            ]))
+        );
+        assert_eq!(
+            models["claude-b"].provider_specific_entry,
+            Some(HashMap::from([("fast".to_string(), 6.0)]))
+        );
+    }
+
+    #[test]
+    fn test_restore_retired_keeps_the_current_fast_multiplier() {
+        let with_fast = |rate| ModelPricing {
+            provider_specific_entry: Some(HashMap::from([("fast".to_string(), rate)])),
+            ..priced(1.0, 2.0)
+        };
+        let mut models = table(&[("claude-a", with_fast(2.0))]);
+        restore_retired(&mut models, table(&[("claude-a", with_fast(6.0))]));
+
+        assert_eq!(
+            models["claude-a"].provider_specific_entry,
+            Some(HashMap::from([("fast".to_string(), 2.0)]))
+        );
+    }
+
+    #[test]
+    fn test_cache_written_by_another_version_is_expired() {
+        let unversioned: PricingCache =
+            serde_json::from_str(&format!(r#"{{"fetched_at":{},"models":{{}}}}"#, now_secs()))
+                .unwrap();
+        assert_eq!(unversioned.version, 0);
+        assert!(unversioned.is_expired());
+
+        let newer = PricingCache {
+            fetched_at: now_secs(),
+            version: PRICING_CACHE_VERSION + 1,
+            models: HashMap::new(),
+        };
+        assert!(newer.is_expired());
+    }
+
+    #[test]
+    fn test_offline_cache_completes_a_stale_table_with_retired_models() {
+        let stale = PricingCache {
+            fetched_at: 12345,
+            version: PRICING_CACHE_VERSION,
+            models: table(&[("claude-opus-5", priced(1.0, 2.0))]),
+        };
+
+        let cache = PricingService::offline_cache(Some(stale));
+
+        assert_eq!(cache.fetched_at, 12345);
+        assert!(cache.is_expired(), "a stale table must still be refetched");
+        assert_eq!(
+            cache.models["claude-opus-5"].input_cost_per_token,
+            Some(1.0)
+        );
+        assert!(cache.models.contains_key("claude-opus-4-1-20250805"));
+    }
+
+    #[test]
+    fn test_offline_cache_prefers_the_snapshot_over_another_versions_table() {
+        let stale = PricingCache {
+            fetched_at: 12345,
+            version: 0,
+            models: table(&[
+                ("claude-opus-5", priced(1.0, 2.0)),
+                ("claude-newer-than-snapshot", priced(3.0, 4.0)),
+            ]),
+        };
+        let snapshot = PricingService::snapshot_cache().models;
+
+        let cache = PricingService::offline_cache(Some(stale));
+
+        assert_eq!(
+            cache.models["claude-opus-5"].input_cost_per_token,
+            snapshot["claude-opus-5"].input_cost_per_token
+        );
+        assert_eq!(
+            cache.models["claude-newer-than-snapshot"].input_cost_per_token,
+            Some(3.0)
+        );
+        assert_eq!(cache.models.len(), snapshot.len() + 1);
+        assert!(cache.is_expired(), "the table must still be refetched");
+    }
+
+    #[test]
+    fn test_offline_cache_without_a_stale_table_is_the_snapshot() {
+        let cache = PricingService::offline_cache(None);
+
+        assert_eq!(cache.fetched_at, 0);
+        assert_eq!(
+            cache.models.len(),
+            PricingService::snapshot_cache().models.len()
         );
     }
 }

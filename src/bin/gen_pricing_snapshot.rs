@@ -2,14 +2,15 @@
 //!
 //! Deserializing into `ModelPricing` is the trim: serde drops every field the
 //! struct does not declare, so the snapshot can never fall behind the fields the
-//! pricing service actually reads. Run via
+//! pricing service actually reads. Models LiteLLM has since removed keep the
+//! price the existing snapshot has for them. Run via
 //! `cargo run --features snapshot-tool --bin gen_pricing_snapshot`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use toktrack::services::pricing::ModelPricing;
+use toktrack::services::pricing::{resolve_aliases, restore_retired, ModelPricing};
 
 const LITELLM_PRICING_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -31,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .error_for_status()?
         .json()?;
 
-    let mut snapshot: BTreeMap<String, ModelPricing> = BTreeMap::new();
+    let mut snapshot: HashMap<String, ModelPricing> = HashMap::new();
     let mut skipped = 0usize;
     for (model, raw) in fetched {
         // `sample_spec` and friends are documentation entries, not models.
@@ -47,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
-        if pricing.has_any_pricing() {
+        if pricing.has_any_pricing() || pricing.alias_of.is_some() {
             snapshot.insert(model, pricing);
         }
     }
@@ -58,14 +59,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let listed = snapshot.len();
+    // A snapshot that exists but does not parse is an error: overwriting it would
+    // drop every retired price.
+    if out_path.exists() {
+        let previous = serde_json::from_str(&std::fs::read_to_string(&out_path)?)?;
+        restore_retired(&mut snapshot, previous);
+    }
+    let restored = snapshot.len() - listed;
+    resolve_aliases(&mut snapshot);
+    // What is left without a price points to a model that has none either.
+    snapshot.retain(|_, pricing| pricing.has_any_pricing());
+
+    // Sorted so that regeneration produces a readable diff.
+    let snapshot: BTreeMap<String, ModelPricing> = snapshot.into_iter().collect();
     let mut json = serde_json::to_string_pretty(&snapshot)?;
     json.push('\n');
     std::fs::write(&out_path, json)?;
 
     println!(
-        "wrote {} priced models to {} ({} skipped)",
+        "wrote {} priced models to {} ({} retired restored, {} skipped)",
         snapshot.len(),
         out_path.display(),
+        restored,
         skipped
     );
     Ok(())
