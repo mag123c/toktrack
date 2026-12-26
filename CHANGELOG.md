@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.23.1](https://github.com/mag123c/toktrack/compare/v2.23.0...v2.23.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cache:** keep Codex days whose rollouts were partly deleted ([#324](https://github.com/mag123c/toktrack/issues/324)) ([bef4e0d](https://github.com/mag123c/toktrack/commit/bef4e0d34074d6cd84428564f30e5e8df6d56679))
+* **cache:** keep days whose session logs were already deleted ([#317](https://github.com/mag123c/toktrack/issues/317)) ([0dc1564](https://github.com/mag123c/toktrack/commit/0dc1564c7c6ffc633791fde194081bce9f0a53e6))
+* **parser:** keep the fullest copy of a streamed Claude response ([#320](https://github.com/mag123c/toktrack/issues/320)) ([1acf835](https://github.com/mag123c/toktrack/commit/1acf8359b3529313945c31428586e8bb803241dc))
+* **services:** price dotted model names with a prefix or suffix ([#321](https://github.com/mag123c/toktrack/issues/321)) ([c995ef5](https://github.com/mag123c/toktrack/commit/c995ef5af8c912cd25e8a32dcb3b73933e3c0bd7))
+
+
+### Performance
+
+* **services:** scan the price table once per model name ([#325](https://github.com/mag123c/toktrack/issues/325)) ([258ab66](https://github.com/mag123c/toktrack/commit/258ab66e50f54be5e6012813f3beb04102a6fccf))
+
 ## [2.23.0](https://github.com/mag123c/toktrack/compare/v2.22.0...v2.23.0) (2026-12-14)
 
 
