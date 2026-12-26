@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use toktrack::services::pricing::{restore_retired, ModelPricing};
+use toktrack::services::pricing::{resolve_aliases, restore_retired, ModelPricing};
 
 const LITELLM_PRICING_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
-        if pricing.has_any_pricing() {
+        if pricing.has_any_pricing() || pricing.alias_of.is_some() {
             snapshot.insert(model, pricing);
         }
     }
@@ -67,6 +67,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         restore_retired(&mut snapshot, previous);
     }
     let restored = snapshot.len() - listed;
+    resolve_aliases(&mut snapshot);
+    // What is left without a price points to a model that has none either.
+    snapshot.retain(|_, pricing| pricing.has_any_pricing());
 
     // Sorted so that regeneration produces a readable diff.
     let snapshot: BTreeMap<String, ModelPricing> = snapshot.into_iter().collect();

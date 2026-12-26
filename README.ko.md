@@ -209,7 +209,8 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 > 1시간 캐시 쓰기는 별도의 높은 단가로, Claude Code의 fast 모드(`/fast`) 요청은 제공사 fast 배수로 계산됩니다.
 > Claude Code의 미국 전용 추론(`inference_geo: us`) 요청은 공개된 1.1배로 계산합니다.
 > 긴 프롬프트를 비싸게 받는 모델(Haiku 5.5는 100K, Gemini와 Grok은 200K, GPT는 272K 초과)은 요청 전체를
-> 높은 단가로 계산합니다. GitHub Copilot CLI 로그에는 세션 합계만 있어 항상 기본 단가로 계산합니다.
+> 높은 단가로 계산합니다. GitHub Copilot CLI와 Grok CLI 로그에는 여러 요청의 합계만 있어 항상 기본 단가로
+> 계산합니다.
 > LiteLLM에 가격이 없는 모델은 비용 자리에 `?`가 떠서 $0을 무료 사용으로 오해하지 않게 합니다.
 
 > Codex의 등급별 비용은 세션에 기록된 `thread_settings_applied.thread_settings.service_tier`
@@ -242,7 +243,7 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 export CLAUDE_CONFIG_DIR="/path/to/.claude"
 ```
 
-커스텀 가격(`web_search`/`web_fetch` 요청당 단가 포함)은 `~/.toktrack/pricing.toml`에 설정할 수 있습니다. 모든 단가는 미국 달러로 입력합니다. 토큰 단가는 100만 토큰당 USD, `web_search`/`web_fetch`는 요청당 USD입니다. toktrack에는 통화 설정이 없으며, 모든 비용은 USD로 계산·합산·표시됩니다.
+커스텀 가격(`web_search`/`web_fetch` 요청당 단가 포함)은 `~/.toktrack/pricing.toml`에 설정할 수 있습니다. 모든 단가는 미국 달러로 입력합니다. 토큰 단가는 100만 토큰당 USD, `web_search`/`web_fetch`는 요청당 USD입니다. 이름이 `_above_200k`로 끝나는 단가는 프롬프트가 200K 토큰을 넘는 요청 전체에 기본 단가 대신 적용합니다. toktrack에는 통화 설정이 없으며, 모든 비용은 USD로 계산·합산·표시됩니다.
 
 ## 성능
 

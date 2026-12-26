@@ -272,9 +272,9 @@ existing snapshot/cache for that remote.
 > fast mode (`/fast`) are billed at the provider's fast multiplier. Claude Code requests served by
 > US-only inference (`inference_geo: us`) are billed at the published 1.1x. Where a vendor charges
 > more for long prompts (Haiku 5.5 above 100K, Gemini and Grok above 200K, GPT above 272K), the whole
-> request is billed at the higher rates. GitHub Copilot CLI logs only session totals, so its usage
-> always gets the base rates. A model LiteLLM has no price for shows `?` instead of a cost, so a $0
-> row is never mistaken for free usage.
+> request is billed at the higher rates. GitHub Copilot CLI and Grok CLI log only the total of several
+> requests, so their usage always gets the base rates. A model LiteLLM has no price for shows `?`
+> instead of a cost, so a $0 row is never mistaken for free usage.
 
 > Codex service tier costs follow the `thread_settings_applied.thread_settings.service_tier`
 > snapshots a session recorded: `priority` (and legacy `fast`), `ultrafast` and `flex` are each
@@ -308,7 +308,7 @@ Each source's data directory can be overridden (matching the upstream CLI's own 
 export CLAUDE_CONFIG_DIR="/path/to/.claude"
 ```
 
-Custom pricing (including `web_search` / `web_fetch` per-request rates) can be set in `~/.toktrack/pricing.toml`. Enter every rate in US dollars: token rates as USD per 1M tokens, and `web_search` / `web_fetch` as USD per request. toktrack has no currency setting; all costs are computed, summed and shown in USD.
+Custom pricing (including `web_search` / `web_fetch` per-request rates) can be set in `~/.toktrack/pricing.toml`. Enter every rate in US dollars: token rates as USD per 1M tokens, and `web_search` / `web_fetch` as USD per request. Rates ending in `_above_200k` replace the base rates for a whole request whose prompt passes 200K tokens. toktrack has no currency setting; all costs are computed, summed and shown in USD.
 
 
 ## Performance
