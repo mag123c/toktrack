@@ -215,7 +215,8 @@ pub fn first_party_name(key: &str) -> Option<&str> {
 
 /// LiteLLM deletes retired models, which would reprice their old usage at $0.
 /// Fills them back in from `previous`. An entry still listed only regains its
-/// `fast` multiplier: other removed rates can be real price cuts.
+/// `fast` multiplier and, at an unchanged input price, a cache read price it
+/// lacks: other removed rates can be real price cuts.
 pub fn restore_retired(
     models: &mut HashMap<String, ModelPricing>,
     previous: HashMap<String, ModelPricing>,
@@ -223,6 +224,11 @@ pub fn restore_retired(
     let is_rate = |rate: Option<f64>| rate.is_some_and(|r| r > 0.0);
     for (key, old) in previous {
         if let Some(current) = models.get_mut(&key) {
+            if current.cache_read_input_token_cost.is_none()
+                && current.input_cost_per_token == old.input_cost_per_token
+            {
+                current.cache_read_input_token_cost = old.cache_read_input_token_cost;
+            }
             if let Some(&fast) = old
                 .provider_specific_entry
                 .iter()
@@ -824,8 +830,8 @@ impl PricingService {
             };
             let rank = (name.len(), std::cmp::Reverse(key.len()));
             let found = if FULL_NAME_VENDORS.iter().any(|v| key_lower.starts_with(v)) {
-                // These vendors discount cached input. Where LiteLLM lacks that price,
-                // agent usage would come out several times too high.
+                // These vendors discount cached input. Where the table lacks that
+                // price, agent usage would come out several times too high.
                 pricing.cache_read_input_token_cost.is_some()
                     && lower.rsplit('/').next() == Some(&super::normalize_model_name(name))
             } else {
@@ -3072,6 +3078,64 @@ web_search_per_request = 0.01
             models["claude-b"].provider_specific_entry,
             Some(HashMap::from([("fast".to_string(), 6.0)]))
         );
+    }
+
+    #[test]
+    fn test_restore_retired_fills_a_missing_cache_read_price() {
+        let with_cache_read = |input, rate| ModelPricing {
+            cache_read_input_token_cost: Some(rate),
+            ..priced(input, 2.0)
+        };
+        let mut models = table(&[
+            ("zai/glm-a", priced(1.0, 2.0)),
+            ("zai/glm-b", with_cache_read(1.0, 0.3)),
+            ("zai/glm-c", priced(5.0, 2.0)),
+        ]);
+        let old = with_cache_read(1.0, 0.1);
+        restore_retired(
+            &mut models,
+            table(&[
+                ("zai/glm-a", old.clone()),
+                ("zai/glm-b", old.clone()),
+                ("zai/glm-c", old),
+            ]),
+        );
+
+        let rate = |key: &str| models[key].cache_read_input_token_cost;
+        assert_eq!(rate("zai/glm-a"), Some(0.1));
+        assert_eq!(rate("zai/glm-b"), Some(0.3), "LiteLLM's own price wins");
+        assert_eq!(rate("zai/glm-c"), None, "the vendor changed its prices");
+    }
+
+    /// LiteLLM lists these without a cached input price. The snapshot has the one
+    /// from docs.z.ai.
+    #[test]
+    fn test_glm_4_5_models_have_their_cached_input_price() {
+        let downloaded = table(&[
+            ("zai/glm-4.5", priced(6e-7, 2.2e-6)),
+            ("zai/glm-4.5-air", priced(2e-7, 1.1e-6)),
+            ("zai/glm-4.5-airx", priced(1.1e-6, 4.5e-6)),
+            ("zai/glm-4.5-flash", priced(0.0, 0.0)),
+            ("zai/glm-4.5-x", priced(2.2e-6, 8.9e-6)),
+            ("zai/glm-4.5v", priced(6e-7, 1.8e-6)),
+        ]);
+        let cache = PricingService::downloaded_cache(downloaded);
+        let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
+        for (model, per_million) in [
+            ("glm-4.5", 0.11),
+            ("GLM-4.5-Air", 0.03),
+            ("zai/glm-4.5-air", 0.03),
+            ("glm-4.5-airx", 0.22),
+            ("glm-4.5-flash", 0.0),
+            ("glm-4.5-x", 0.45),
+            ("glm-4.5v", 0.11),
+        ] {
+            let rate = service
+                .get_pricing(model)
+                .and_then(|p| p.cache_read_input_token_cost)
+                .unwrap_or_else(|| panic!("{model} has no cached input price"));
+            assert!((rate * 1e6 - per_million).abs() < 1e-9, "{model}: {rate}");
+        }
     }
 
     #[test]
