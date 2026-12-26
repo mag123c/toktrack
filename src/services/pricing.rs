@@ -3308,6 +3308,28 @@ web_search_per_request = 0.01
     }
 
     #[test]
+    fn test_prompt_over_512k_raises_every_rate() {
+        let service = service_from_json(
+            r#"{
+                "minimax/MiniMax-M3": {
+                    "input_cost_per_token": 3e-07,
+                    "output_cost_per_token": 1.2e-06,
+                    "cache_read_input_token_cost": 6e-08,
+                    "input_cost_per_token_above_512k_tokens": 6e-07,
+                    "output_cost_per_token_above_512k_tokens": 2.4e-06,
+                    "cache_read_input_token_cost_above_512k_tokens": 1.2e-07
+                }
+            }"#,
+        );
+        let entry = make_entry(Some("MiniMax-M3"), 1_000, 2_000, 512_000, 0, None);
+        assert_cost(
+            &service,
+            &entry,
+            1_000.0 * 6e-07 + 512_000.0 * 1.2e-07 + 2_000.0 * 2.4e-06,
+        );
+    }
+
+    #[test]
     fn test_highest_crossed_breakpoint_with_a_rate_wins() {
         let service = service_from_json(
             r#"{
