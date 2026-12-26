@@ -98,6 +98,13 @@ pub trait CLIParser: Send + Sync {
         false
     }
 
+    /// Days after which the tool deletes its own logs, if it does so by default.
+    /// A day at least this old may have only part of its logs left, so the cache
+    /// must not replace it with a smaller recomputed one.
+    fn log_retention_days(&self) -> Option<i64> {
+        None
+    }
+
     /// Parse all files in parallel using rayon, with deduplication
     fn parse_all(&self) -> Result<Vec<UsageEntry>> {
         let files = self.collect_files();

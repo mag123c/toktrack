@@ -362,10 +362,15 @@ fn open_saved_file(path: &Path, reveal: bool) -> io::Result<bool> {
         });
         command
     };
-    run_opener(command)
+    run_opener(command, OPENER_WAIT)
 }
 
-fn run_opener(mut command: Command) -> io::Result<bool> {
+/// How long to wait for the opener to fail before treating it as a running viewer.
+const OPENER_WAIT: Duration = Duration::from_millis(300);
+
+/// `Ok(true)` if the opener exited successfully within `wait`, `Ok(false)` if it
+/// is still running by then.
+fn run_opener(mut command: Command, wait: Duration) -> io::Result<bool> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -380,7 +385,7 @@ fn run_opener(mut command: Command) -> io::Result<bool> {
                     "opener exited with status {status}"
                 )))
             }
-            Ok(None) if started.elapsed() < Duration::from_millis(300) => {
+            Ok(None) if started.elapsed() < wait => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Ok(None) => {
@@ -921,7 +926,7 @@ mod tests {
             .env("TOKTRACK_TEST_OPEN_MARKER", &marker);
 
         let started = Instant::now();
-        assert!(!run_opener(command).unwrap());
+        assert!(!run_opener(command, OPENER_WAIT).unwrap());
 
         assert!(started.elapsed() < Duration::from_millis(900));
         while !marker.exists() && started.elapsed() < Duration::from_secs(3) {
@@ -941,7 +946,7 @@ mod tests {
             .stdin(Stdio::piped());
 
         let started = Instant::now();
-        run_opener(command).unwrap();
+        run_opener(command, OPENER_WAIT).unwrap();
 
         while !marker.exists() && started.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(20));
@@ -955,7 +960,9 @@ mod tests {
         command
             .args(["--exact", "cli::recap::tests::opener_fixture"])
             .env("TOKTRACK_TEST_OPEN_FAIL", "1");
-        let result = run_opener(command);
+        // Starting the test binary and panicking with a backtrace can take longer
+        // than `OPENER_WAIT` on a Windows runner.
+        let result = run_opener(command, Duration::from_secs(30));
         let path = Path::new("/private/very/long/path/recap.mp4");
 
         assert!(result.is_err());
