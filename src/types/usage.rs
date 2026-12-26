@@ -119,10 +119,28 @@ pub struct UsageEntry {
     /// `None` for sources that do not record a project (Codex, Gemini, etc.).
     #[serde(default)]
     pub project: Option<String>,
-    /// Request served in fast mode (Claude Code `usage.speed == "fast"`), which
-    /// bills at the provider's fast multiplier. Claude records a speed; Codex persists service tier settings.
+    /// Request settings that multiply the token rates.
     #[serde(default)]
-    pub fast_speed: bool,
+    pub price_modifiers: PriceModifiers,
+}
+
+/// How a request was served, as far as it changes what its tokens bill at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PriceModifiers {
+    pub speed: Speed,
+    /// US-only inference (Claude Code `usage.inference_geo == "us"`).
+    pub us_only: bool,
+}
+
+/// Claude Code records a speed per request (`usage.speed`); Codex persists
+/// service tier settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Speed {
+    #[default]
+    Standard,
+    Fast,
+    Flex,
+    Ultrafast,
 }
 
 impl UsageEntry {
@@ -544,7 +562,7 @@ mod tests {
     #[test]
     fn test_usage_entry_total_tokens() {
         let entry = UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: Utc::now(),
             model: Some("claude-sonnet-4".into()),
             input_tokens: 100,
@@ -570,7 +588,7 @@ mod tests {
     #[test]
     fn test_usage_entry_total_tokens_with_thinking() {
         let entry = UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: Utc::now(),
             model: Some("gemini-2.5-pro".into()),
             input_tokens: 100,
@@ -596,7 +614,7 @@ mod tests {
     #[test]
     fn test_usage_entry_dedup_hash() {
         let entry = UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: Utc::now(),
             model: None,
             input_tokens: 0,
@@ -622,7 +640,7 @@ mod tests {
     #[test]
     fn test_usage_entry_dedup_hash_missing() {
         let entry = UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: Utc::now(),
             model: None,
             input_tokens: 0,
@@ -648,7 +666,7 @@ mod tests {
     #[test]
     fn test_usage_entry_dedup_hash_fallback_message_only() {
         let entry = UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: Utc::now(),
             model: Some("gpt-4".into()),
             input_tokens: 100,
@@ -679,7 +697,7 @@ mod tests {
         // but the point is local_date() uses Local timezone conversion
         let utc_ts = Utc.with_ymd_and_hms(2024, 2, 6, 3, 0, 0).unwrap();
         let entry = UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: utc_ts,
             model: Some("claude".into()),
             input_tokens: 100,
@@ -709,7 +727,7 @@ mod tests {
         // may map to the next day in local time
         let late_utc = Utc.with_ymd_and_hms(2024, 2, 5, 23, 0, 0).unwrap();
         let late_entry = UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: late_utc,
             model: None,
             input_tokens: 0,
@@ -742,7 +760,7 @@ mod tests {
     fn test_model_usage_add() {
         let mut usage = ModelUsage::default();
         let entry = UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: Utc::now(),
             model: Some("claude".into()),
             input_tokens: 100,

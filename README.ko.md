@@ -207,18 +207,19 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 > LiteLLM이 목록에서 지운 모델도 마지막으로 공개된 가격으로 계속 계산합니다.
 > LiteLLM에 시작 날짜와 함께 올라온 가격 변경은 그 날짜 이후의 사용량부터 적용합니다.
 > 1시간 캐시 쓰기는 별도의 높은 단가로, Claude Code의 fast 모드(`/fast`) 요청은 제공사 fast 배수로 계산됩니다.
+> Claude Code의 미국 전용 추론(`inference_geo: us`) 요청은 공개된 1.1배로 계산합니다.
 > 긴 프롬프트를 비싸게 받는 모델(Haiku 5.5는 100K, Gemini와 Grok은 200K, GPT는 272K 초과)은 요청 전체를
 > 높은 단가로 계산합니다. GitHub Copilot CLI 로그에는 세션 합계만 있어 항상 기본 단가로 계산합니다.
 > LiteLLM에 가격이 없는 모델은 비용 자리에 `?`가 떠서 $0을 무료 사용으로 오해하지 않게 합니다.
 
-> Codex의 Fast 비용은 세션에 기록된 `thread_settings_applied.thread_settings.service_tier`
-> 스냅샷을 따릅니다. `priority`와 구버전 값 `fast`는 Fast 단가로, 나머지 값이나 누락은 Standard로
-> 계산됩니다. Codex가 tier를 남기는 자리는 이 이벤트뿐이고 이 이벤트가 하나도 없는 세션도 많아서,
-> tier 기록이 없는 사용량은 현재 로컬 설정을 끌어다 쓰지 않고 Standard로 남습니다. Fast 모드로 돌린
-> 모든 세션이 아니라 tier를 기록한 세션에만 Fast 단가가 붙는다고 보시면 됩니다. 배수는 LiteLLM에 있는
-> 그 모델의 Fast 단가에서 나오며, 공개된 Fast 단가가 없는 모델은 Standard로 둡니다. 이 값들은 달러 기준
-> 추정치이지 ChatGPT 크레딧 잔액이 아닙니다. 업그레이드하면 로그가 남아 있는 날짜는 다시 계산하고,
-> 로그가 사라진 날짜의 캐시 기록은 그대로 보존합니다.
+> Codex의 등급별 비용은 세션에 기록된 `thread_settings_applied.thread_settings.service_tier`
+> 스냅샷을 따릅니다. `priority`(와 구버전 값 `fast`), `ultrafast`, `flex`는 각각 그 등급의 공개 단가로
+> 계산되고, 등급이 없거나 모르는 값이면 Standard로 계산됩니다. Codex가 tier를 남기는 자리는 이 이벤트뿐이고
+> 이 이벤트가 하나도 없는 세션도 많아서, tier 기록이 없는 사용량은 현재 로컬 설정을 끌어다 쓰지 않고
+> Standard로 남습니다. 해당 등급으로 돌린 모든 세션이 아니라 tier를 기록한 세션에만 등급 단가가 붙는다고
+> 보시면 됩니다. 배수는 LiteLLM에 있는 그 모델의 등급 단가에서 나오며, 그 등급의 공개 단가가 없는 모델은
+> Standard로 둡니다. 이 값들은 달러 기준 추정치이지 ChatGPT 크레딧 잔액이 아닙니다. 업그레이드하면 로그가
+> 남아 있는 날짜는 다시 계산하고, 로그가 사라진 날짜의 캐시 기록은 그대로 보존합니다.
 
 ### 환경 변수
 

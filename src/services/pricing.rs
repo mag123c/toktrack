@@ -4,7 +4,7 @@
 //! Supports auto mode: uses pre-calculated cost_usd when available,
 //! falls back to token-based calculation otherwise.
 
-use crate::types::{Result, ToktrackError, UsageEntry};
+use crate::types::{Result, Speed, ToktrackError, UsageEntry};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,7 +29,7 @@ const CACHE_TTL_SECS: i64 = 3600;
 
 /// Bump when a `ModelPricing` field or the way the table is filled changes, so a
 /// cache written by another build is refetched instead of reused.
-const PRICING_CACHE_VERSION: u32 = 3;
+const PRICING_CACHE_VERSION: u32 = 4;
 
 /// HTTP request timeout in seconds
 const REQUEST_TIMEOUT_SECS: u64 = 10;
@@ -119,11 +119,10 @@ pub struct ModelPricing {
     // Reasoning/thinking token cost; falls back to the output rate when absent
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_reasoning_token: Option<f64>,
-    /// Provider-specific rate multipliers keyed by mode (LiteLLM ships `fast`
-    /// and `us`). Only `fast` is applied: Claude Code records the speed per
-    /// request, while `inference_geo` reads `not_available` in practice. The
-    /// same LiteLLM key also carries non-numeric provider metadata on other
-    /// models, so anything that is not a number is dropped.
+    /// Provider-specific rate multipliers keyed by mode: `fast` for Claude
+    /// Code's fast speed and `us` for US-only inference. The same LiteLLM key
+    /// also carries non-numeric provider metadata on other models, so anything
+    /// that is not a number is dropped.
     #[serde(
         default,
         deserialize_with = "deserialize_numeric_map",
@@ -133,6 +132,11 @@ pub struct ModelPricing {
     /// OpenAI's Fast rate; its ratio to the input rate is the Fast multiplier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token_priority: Option<f64>,
+    /// OpenAI's Flex and Ultrafast rates, applied as ratios the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_token_flex: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_token_ultrafast: Option<f64>,
     /// Qwen's explicit-cache read rate, which Qwen Code uses by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_cache_read_input_token_cost: Option<f64>,
@@ -473,27 +477,46 @@ fn prompt_tokens(entry: &UsageEntry) -> u64 {
         .saturating_add(entry.cache_creation_tokens)
 }
 
-/// Rate multiplier for the speed the request ran at. Claude entries carry it in
-/// `provider_specific_entry.fast`; OpenAI ones publish a priority rate instead.
-/// Other providers' priority rates mean something else, and unknown rates bill
-/// at 1x.
-fn speed_multiplier(entry: &UsageEntry, litellm: Option<&ModelPricing>) -> f64 {
-    let Some(pricing) = litellm.filter(|_| entry.fast_speed) else {
+/// Token rate multiplier for how the request was served: its speed times its
+/// inference region. Unknown rates bill at 1x.
+fn rate_multiplier(entry: &UsageEntry, litellm: Option<&ModelPricing>) -> f64 {
+    let Some(pricing) = litellm else {
         return 1.0;
     };
-    if let Some(rate) = pricing
+    let region = if entry.price_modifiers.us_only {
+        provider_multiplier(pricing, "us").unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    speed_multiplier(entry, pricing) * region
+}
+
+fn provider_multiplier(pricing: &ModelPricing, mode: &str) -> Option<f64> {
+    pricing
         .provider_specific_entry
         .as_ref()
-        .and_then(|m| m.get("fast"))
-    {
-        return *rate;
-    }
+        .and_then(|m| m.get(mode))
+        .copied()
+}
+
+/// Claude entries carry their Fast multiplier in `provider_specific_entry.fast`;
+/// OpenAI ones publish a rate per service tier instead. Other providers' tier
+/// rates mean something else.
+fn speed_multiplier(entry: &UsageEntry, pricing: &ModelPricing) -> f64 {
+    let tier_rate = match entry.price_modifiers.speed {
+        Speed::Standard => return 1.0,
+        Speed::Fast => {
+            if let Some(multiplier) = provider_multiplier(pricing, "fast") {
+                return multiplier;
+            }
+            pricing.input_cost_per_token_priority
+        }
+        Speed::Flex => pricing.input_cost_per_token_flex,
+        Speed::Ultrafast => pricing.input_cost_per_token_ultrafast,
+    };
     let openai = entry.provider.as_deref().is_none_or(|p| p == "openai");
-    match (
-        pricing.input_cost_per_token_priority,
-        pricing.input_cost_per_token,
-    ) {
-        (Some(priority), Some(standard)) if openai && standard > 0.0 => priority / standard,
+    match (tier_rate, pricing.input_cost_per_token) {
+        (Some(tier), Some(standard)) if openai && standard > 0.0 => tier / standard,
         _ => 1.0,
     }
 }
@@ -625,19 +648,21 @@ impl PricingService {
     }
 
     /// Get custom model pricing as ModelPricing (converting $/1M to $/token)
-    fn get_custom_pricing(&self, model: &str) -> Option<ModelPricing> {
+    fn get_custom_pricing(&self, model: &str, source: Option<&str>) -> Option<ModelPricing> {
         let custom = self.custom.as_ref()?;
         let models = custom.models.as_ref()?;
         let custom_model = models.get(model)?;
 
         let to_per_token = |v: Option<f64>| v.map(|x| x / 1_000_000.0);
+        // A cache rate the user left out is free, unlike an unpublished one. Codex
+        // logs cache writes as part of its input, so there they bill as input.
+        let codex = source.is_some_and(|s| s.split('@').next() == Some("codex"));
 
         Some(ModelPricing {
             input_cost_per_token: to_per_token(custom_model.input),
             output_cost_per_token: to_per_token(custom_model.output),
-            // A cache rate the user left out is free, unlike an unpublished one.
             cache_creation_input_token_cost: to_per_token(
-                custom_model.cache_creation.or(Some(0.0)),
+                custom_model.cache_creation.or((!codex).then_some(0.0)),
             ),
             cache_read_input_token_cost: to_per_token(custom_model.cache_read.or(Some(0.0))),
             cache_creation_5m_token_cost: to_per_token(custom_model.cache_creation_5m),
@@ -777,7 +802,7 @@ impl PricingService {
             None => return 0.0,
         };
 
-        let custom = self.get_custom_pricing(model);
+        let custom = self.get_custom_pricing(model, entry.source.as_deref());
         let litellm = self.get_pricing(model).map(|p| p.at(entry.timestamp));
 
         let pricing = match (&custom, litellm) {
@@ -823,11 +848,11 @@ impl PricingService {
         let web_search_cost = self.get_web_search_cost(entry, pricing);
         let web_fetch_cost = self.get_web_fetch_cost(entry);
 
-        // Fast mode multiplies the token rates; per-request tool charges are flat.
-        // Custom pricing has no way to express a multiplier, so it comes from
-        // LiteLLM either way: overriding a base rate must not drop fast billing.
+        // Speed and region multiply the token rates; per-request tool charges are
+        // flat. Custom pricing has no way to express a multiplier, so it comes from
+        // LiteLLM either way: overriding a base rate must not drop it.
         let token_cost = (input + output + cache_read + cache_creation + reasoning)
-            * speed_multiplier(entry, litellm);
+            * rate_multiplier(entry, litellm);
 
         token_cost + web_search_cost + web_fetch_cost
     }
@@ -939,6 +964,7 @@ impl PricingService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::PriceModifiers;
     use chrono::Utc;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
@@ -952,7 +978,7 @@ mod tests {
         cost_usd: Option<f64>,
     ) -> UsageEntry {
         UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: Utc::now(),
             model: model.map(String::from),
             input_tokens: input,
@@ -2633,20 +2659,20 @@ web_search_per_request = 0.01
         let pricing = priority_pricing(5e-06, 1.25e-05);
         let mut entry = make_entry(Some("gpt-5.5"), 100, 10, 0, 0, None);
         entry.source = Some("codex@remote".into());
-        assert_eq!(speed_multiplier(&entry, Some(&pricing)), 1.0);
-        entry.fast_speed = true;
+        assert_eq!(rate_multiplier(&entry, Some(&pricing)), 1.0);
+        entry.price_modifiers.speed = Speed::Fast;
         entry.provider = Some("openai".into());
-        assert!((speed_multiplier(&entry, Some(&pricing)) - 2.5).abs() < 1e-12);
+        assert!((rate_multiplier(&entry, Some(&pricing)) - 2.5).abs() < 1e-12);
         entry.provider = Some("custom".into());
-        assert_eq!(speed_multiplier(&entry, Some(&pricing)), 1.0);
-        assert_eq!(speed_multiplier(&entry, None), 1.0);
+        assert_eq!(rate_multiplier(&entry, Some(&pricing)), 1.0);
+        assert_eq!(rate_multiplier(&entry, None), 1.0);
         // An explicit `fast` multiplier wins over the priority ratio.
         entry.provider = None;
         let pricing = ModelPricing {
             provider_specific_entry: Some(HashMap::from([("fast".into(), 3.0)])),
             ..pricing
         };
-        assert_eq!(speed_multiplier(&entry, Some(&pricing)), 3.0);
+        assert_eq!(rate_multiplier(&entry, Some(&pricing)), 3.0);
     }
 
     /// Codex offers a `priority` tier for models that have no published Fast
@@ -2655,7 +2681,7 @@ web_search_per_request = 0.01
     fn test_fast_without_a_published_rate_stays_standard() {
         let mut entry = make_entry(Some("gpt-reserve"), 100, 10, 0, 0, None);
         entry.source = Some("codex".into());
-        entry.fast_speed = true;
+        entry.price_modifiers.speed = Speed::Fast;
         for pricing in [
             ModelPricing {
                 input_cost_per_token: Some(1e-06),
@@ -2663,7 +2689,7 @@ web_search_per_request = 0.01
             },
             priority_pricing(0.0, 1e-06),
         ] {
-            assert_eq!(speed_multiplier(&entry, Some(&pricing)), 1.0);
+            assert_eq!(rate_multiplier(&entry, Some(&pricing)), 1.0);
         }
     }
 
@@ -2673,7 +2699,7 @@ web_search_per_request = 0.01
 
         let mut entry = make_entry(Some("claude-opus-5"), 1_000_000, 0, 0, 0, None);
         let standard = service.calculate_cost(&entry);
-        entry.fast_speed = true;
+        entry.price_modifiers.speed = Speed::Fast;
         let fast = service.calculate_cost(&entry);
 
         // claude-opus-5 in the test cache carries provider_specific_entry.fast = 2.0
@@ -2692,7 +2718,7 @@ web_search_per_request = 0.01
         // claude-sonnet-4 has no provider_specific_entry
         let mut entry = make_entry(Some("claude-sonnet-4"), 1_000_000, 0, 0, 0, None);
         let standard = service.calculate_cost(&entry);
-        entry.fast_speed = true;
+        entry.price_modifiers.speed = Speed::Fast;
         let fast = service.calculate_cost(&entry);
 
         assert!(
@@ -2707,7 +2733,7 @@ web_search_per_request = 0.01
 
         let mut entry = make_entry(Some("claude-opus-5"), 1_000_000, 0, 0, 0, None);
         entry.web_search_requests = 10;
-        entry.fast_speed = true;
+        entry.price_modifiers.speed = Speed::Fast;
 
         let cost = service.calculate_cost(&entry);
 
@@ -2751,7 +2777,7 @@ web_search_per_request = 0.01
             .with_custom_pricing(Some(custom));
 
         let mut entry = make_entry(Some("claude-opus-5"), 1_000_000, 0, 0, 0, None);
-        entry.fast_speed = true;
+        entry.price_modifiers.speed = Speed::Fast;
 
         let cost = service.calculate_cost(&entry);
 
@@ -3303,7 +3329,7 @@ web_search_per_request = 0.01
         ] {
             let mut entry = make_entry(Some(model), 1_000, 0, 0, 0, None);
             entry.source = Some("codex".into());
-            entry.fast_speed = true;
+            entry.price_modifiers.speed = Speed::Fast;
             assert_cost(&service, &entry, expected);
             entry.provider = Some("openai".into());
             assert_cost(&service, &entry, expected);
@@ -3315,7 +3341,7 @@ web_search_per_request = 0.01
         let service = service_from_json(GPT_6_1_SOL);
         let mut entry = make_entry(Some("gpt-5.5"), 1_000, 0, 0, 0, None);
         entry.source = Some("codex".into());
-        entry.fast_speed = true;
+        entry.price_modifiers.speed = Speed::Fast;
         entry.provider = Some("custom".into());
         assert_cost(&service, &entry, 1_000.0 * 5e-06);
         entry.provider = None;
@@ -3353,8 +3379,165 @@ web_search_per_request = 0.01
         let service = service_from_json(GPT_6_1_SOL).with_custom_pricing(Some(config));
         let mut entry = make_entry(Some("gpt-5.5"), 1_000, 0, 0, 0, None);
         entry.source = Some("codex".into());
-        entry.fast_speed = true;
+        entry.price_modifiers.speed = Speed::Fast;
         assert_cost(&service, &entry, 2.5 * 1_000.0 * 4e-06);
+    }
+
+    const TIERED: &str = r#"{
+        "gpt-tiers": {
+            "input_cost_per_token": 2e-06,
+            "output_cost_per_token": 1e-05,
+            "cache_read_input_token_cost": 2e-07,
+            "cache_creation_input_token_cost": 2.5e-06,
+            "input_cost_per_token_flex": 1e-06,
+            "input_cost_per_token_ultrafast": 6e-06
+        },
+        "gpt-untiered": {
+            "input_cost_per_token": 2e-06,
+            "output_cost_per_token": 1e-05
+        }
+    }"#;
+
+    fn codex_entry(model: &str, speed: Speed) -> UsageEntry {
+        let mut entry = make_entry(Some(model), 1_000, 100, 500, 200, None);
+        entry.source = Some("codex".into());
+        entry.price_modifiers.speed = speed;
+        entry
+    }
+
+    #[test]
+    fn test_flex_and_ultrafast_bill_at_their_published_ratio() {
+        let service = service_from_json(TIERED);
+        let standard = 1_000.0 * 2e-06 + 100.0 * 1e-05 + 500.0 * 2e-07 + 200.0 * 2.5e-06;
+        for (speed, multiplier) in [(Speed::Flex, 0.5), (Speed::Ultrafast, 3.0)] {
+            let mut entry = codex_entry("gpt-tiers", speed);
+            assert_cost(&service, &entry, multiplier * standard);
+            entry.provider = Some("openai".into());
+            assert_cost(&service, &entry, multiplier * standard);
+        }
+    }
+
+    #[test]
+    fn test_unpublished_tiers_and_other_providers_stay_standard() {
+        let service = service_from_json(TIERED);
+        for speed in [Speed::Flex, Speed::Ultrafast] {
+            let entry = codex_entry("gpt-untiered", speed);
+            // No cache rates are published here, so both bill as input.
+            assert_cost(&service, &entry, 1_700.0 * 2e-06 + 100.0 * 1e-05);
+
+            let mut entry = codex_entry("gpt-tiers", speed);
+            entry.provider = Some("custom".into());
+            let standard = 1_000.0 * 2e-06 + 100.0 * 1e-05 + 500.0 * 2e-07 + 200.0 * 2.5e-06;
+            assert_cost(&service, &entry, standard);
+        }
+    }
+
+    #[test]
+    fn test_us_only_inference_multiplies_token_rates_and_fast() {
+        let service = service_from_json(
+            r#"{
+                "claude-geo": {
+                    "input_cost_per_token": 1e-06,
+                    "output_cost_per_token": 5e-06,
+                    "cache_read_input_token_cost": 1e-07,
+                    "cache_creation_input_token_cost": 1.25e-06,
+                    "cache_creation_input_token_cost_above_1hr": 2e-06,
+                    "search_context_cost_per_query": { "search_context_size_medium": 0.01 },
+                    "provider_specific_entry": { "fast": 2.0, "us": 1.1 }
+                },
+                "claude-no-geo": {
+                    "input_cost_per_token": 1e-06,
+                    "provider_specific_entry": { "fast": 2.0 }
+                },
+                "claude-plain": { "input_cost_per_token": 1e-06 }
+            }"#,
+        );
+        let mut entry = make_entry(Some("claude-geo"), 1_000, 100, 500, 300, None);
+        entry.cache_creation_5m_tokens = 100;
+        entry.cache_creation_1h_tokens = 200;
+        entry.web_search_requests = 1;
+        entry.price_modifiers.us_only = true;
+        let tokens =
+            1_000.0 * 1e-06 + 100.0 * 5e-06 + 500.0 * 1e-07 + 100.0 * 1.25e-06 + 200.0 * 2e-06;
+        assert_cost(&service, &entry, 1.1 * tokens + 0.01);
+        entry.price_modifiers.speed = Speed::Fast;
+        assert_cost(&service, &entry, 2.0 * 1.1 * tokens + 0.01);
+
+        for (model, expected) in [("claude-no-geo", 2.0), ("claude-plain", 1.0)] {
+            let mut entry = make_entry(Some(model), 1_000, 0, 0, 0, None);
+            entry.price_modifiers = PriceModifiers {
+                speed: Speed::Fast,
+                us_only: true,
+            };
+            assert_cost(&service, &entry, expected * 1_000.0 * 1e-06);
+        }
+    }
+
+    #[test]
+    fn test_codex_cache_writes_bill_at_the_published_write_rate() {
+        use crate::parsers::{CLIParser, CodexParser};
+
+        let service = service_from_json(TIERED);
+        for (model, expected) in [
+            (
+                "gpt-tiers",
+                100.0 * 2e-06 + 600.0 * 2e-07 + 300.0 * 2.5e-06 + 50.0 * 1e-05,
+            ),
+            // No cache rates are published, so reads and writes bill as input.
+            ("gpt-untiered", 1_000.0 * 2e-06 + 50.0 * 1e-05),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("rollout.jsonl");
+            let usage = serde_json::json!({"input_tokens":1000, "cached_input_tokens":600, "cache_write_input_tokens":300, "output_tokens":50});
+            let lines = [
+                serde_json::json!({"type":"turn_context", "timestamp":"2026-09-20T00:00:00Z", "payload":{"model":model}}).to_string(),
+                serde_json::json!({"type":"event_msg", "timestamp":"2026-09-20T00:00:01Z", "payload":{"type":"token_count", "info":{"total_token_usage":usage.clone(), "last_token_usage":usage}}}).to_string(),
+            ];
+            fs::write(&path, lines.join("\n")).unwrap();
+            let entries = CodexParser::with_data_dir(temp.path().into())
+                .parse_file(&path)
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_cost(&service, &entries[0], expected);
+        }
+    }
+
+    #[test]
+    fn test_custom_pricing_without_a_write_rate_bills_codex_writes_as_input() {
+        let config: CustomPricingConfig = toml::from_str(
+            "[models.\"mine\"]\ninput = 1.0\ncache_read = 0.1\ninput_above_200k = 2.0\n",
+        )
+        .unwrap();
+        let service = service_from_json("{}").with_custom_pricing(Some(config));
+        for source in ["codex", "codex@laptop"] {
+            let mut entry = make_entry(Some("mine"), 1_000, 0, 1_000, 500, None);
+            entry.source = Some(source.into());
+            assert_cost(&service, &entry, 1_500.0 * 1e-06 + 1_000.0 * 1e-07);
+            entry.input_tokens = 200_000;
+            assert_cost(&service, &entry, 200_500.0 * 2e-06 + 1_000.0 * 1e-07);
+        }
+    }
+
+    #[test]
+    fn test_scheduled_ultrafast_price_applies_from_its_date() {
+        let service = service_from_json(
+            r#"{
+                "gpt-test": {
+                    "input_cost_per_token": 2e-06,
+                    "input_cost_per_token_ultrafast": 6e-06,
+                    "scheduled_pricing": [
+                        {"effective_at": "2027-03-01T00:00:00Z", "input_cost_per_token_ultrafast": 1.2e-05}
+                    ]
+                }
+            }"#,
+        );
+        for (timestamp, multiplier) in
+            [("2027-02-28T23:59:59Z", 3.0), ("2027-03-01T00:00:00Z", 6.0)]
+        {
+            let mut entry = entry_at("gpt-test", timestamp, 1_000, 0);
+            entry.price_modifiers.speed = Speed::Ultrafast;
+            assert_cost(&service, &entry, multiplier * 1_000.0 * 2e-06);
+        }
     }
 
     fn entry_at(model: &str, timestamp: &str, input: u64, output: u64) -> UsageEntry {
@@ -3502,7 +3685,7 @@ web_search_per_request = 0.01
             [("2027-02-28T23:59:59Z", 2.0), ("2027-03-01T00:00:00Z", 6.0)]
         {
             let mut entry = entry_at("gpt-test", timestamp, 1_000, 0);
-            entry.fast_speed = true;
+            entry.price_modifiers.speed = Speed::Fast;
             assert_cost(&service, &entry, multiplier * 1_000.0 * 1e-06);
         }
     }

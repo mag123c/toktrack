@@ -280,7 +280,7 @@ impl GrokParser {
         let dedup_seed = ctx.event_id.or(ctx.prompt_id);
 
         UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: ctx.timestamp,
             model: model.map(String::from),
             input_tokens: mapped.input_tokens,

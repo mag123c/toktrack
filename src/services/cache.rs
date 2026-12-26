@@ -77,8 +77,11 @@ fn normalize_model_keys(models: HashMap<String, ModelUsage>) -> HashMap<String, 
 /// subagents inheriting their parent session's. v23 re-dates Antigravity
 /// (agy 1.5.12+) generations from their steps instead of the DB mtime. v24
 /// backfills Codex rollouts compressed to `.jsonl.zst`. v25 deduplicates Codex
-/// fork replays across rollout files.
-const CACHE_VERSION: u32 = 25;
+/// fork replays across rollout files. v26 prices past days by the published
+/// rules (whole-request long-prompt rates, service tiers, Qwen ranges, retired,
+/// Qwen and Grok models) and backfills sessions CLIs moved elsewhere (Qwen Code
+/// subagents and archives, Gemini CLI sandbox).
+const CACHE_VERSION: u32 = 26;
 
 /// Margin subtracted from `updated_at` before taking its local date.
 /// `updated_at` is stamped when the cache is saved, after parsing, so a run that
@@ -408,7 +411,7 @@ mod tests {
         cost: Option<f64>,
     ) -> UsageEntry {
         UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: Utc.with_ymd_and_hms(year, month, day, 12, 0, 0).unwrap(),
             model: model.map(String::from),
             input_tokens: input,
@@ -486,7 +489,7 @@ mod tests {
 
         let entries = vec![
             UsageEntry {
-                fast_speed: false,
+                price_modifiers: Default::default(),
                 timestamp: yesterday.and_hms_opt(12, 0, 0).unwrap().and_utc(),
                 model: Some("claude".to_string()),
                 input_tokens: 100,
@@ -507,7 +510,7 @@ mod tests {
                 project: None,
             },
             UsageEntry {
-                fast_speed: false,
+                price_modifiers: Default::default(),
                 timestamp: today.and_hms_opt(12, 0, 0).unwrap().and_utc(),
                 model: Some("claude".to_string()),
                 input_tokens: 200,
@@ -597,7 +600,7 @@ mod tests {
         fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
 
         let entries = vec![UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: today.and_hms_opt(12, 0, 0).unwrap().and_utc(),
             model: Some("claude".to_string()),
             input_tokens: 100,
@@ -672,7 +675,7 @@ mod tests {
         fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
 
         let entries = vec![UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: today.and_hms_opt(15, 0, 0).unwrap().and_utc(),
             model: Some("claude".to_string()),
             input_tokens: 200,
