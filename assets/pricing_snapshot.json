@@ -12772,7 +12772,7 @@
     "output_cost_per_token": 4e-6,
     "cache_read_input_token_cost": 8e-8,
     "cache_creation_input_token_cost": 1e-6,
-    "cache_creation_input_token_cost_above_1hr": 6e-6,
+    "cache_creation_input_token_cost_above_1hr": 1.6e-6,
     "search_context_cost_per_query": {
       "search_context_size_low": 0.01,
       "search_context_size_medium": 0.01,
@@ -12780,11 +12780,11 @@
     }
   },
   "claude-3-5-haiku-latest": {
-    "input_cost_per_token": 1e-6,
-    "output_cost_per_token": 5e-6,
-    "cache_read_input_token_cost": 1e-7,
-    "cache_creation_input_token_cost": 1.25e-6,
-    "cache_creation_input_token_cost_above_1hr": 6e-6,
+    "input_cost_per_token": 8e-7,
+    "output_cost_per_token": 4e-6,
+    "cache_read_input_token_cost": 8e-8,
+    "cache_creation_input_token_cost": 1e-6,
+    "cache_creation_input_token_cost_above_1hr": 1.6e-6,
     "search_context_cost_per_query": {
       "search_context_size_low": 0.01,
       "search_context_size_medium": 0.01,
@@ -12865,13 +12865,14 @@
     "output_cost_per_token": 0.000075,
     "cache_read_input_token_cost": 1.5e-6,
     "cache_creation_input_token_cost": 0.00001875,
-    "cache_creation_input_token_cost_above_1hr": 6e-6
+    "cache_creation_input_token_cost_above_1hr": 0.00003
   },
   "claude-4-opus-20250514": {
     "input_cost_per_token": 0.000015,
     "output_cost_per_token": 0.000075,
     "cache_read_input_token_cost": 1.5e-6,
     "cache_creation_input_token_cost": 0.00001875,
+    "cache_creation_input_token_cost_above_1hr": 0.00003,
     "search_context_cost_per_query": {
       "search_context_size_low": 0.01,
       "search_context_size_medium": 0.01,
@@ -12887,6 +12888,8 @@
     "output_cost_per_token_above_200k_tokens": 0.0000225,
     "cache_read_input_token_cost_above_200k_tokens": 6e-7,
     "cache_creation_input_token_cost_above_200k_tokens": 7.5e-6,
+    "cache_creation_input_token_cost_above_1hr": 6e-6,
+    "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 0.000012,
     "search_context_cost_per_query": {
       "search_context_size_low": 0.01,
       "search_context_size_medium": 0.01,
@@ -13292,6 +13295,7 @@
     "cache_read_input_token_cost_above_200k_tokens": 6e-7,
     "cache_creation_input_token_cost_above_200k_tokens": 7.5e-6,
     "cache_creation_input_token_cost_above_1hr": 6e-6,
+    "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 0.000012,
     "search_context_cost_per_query": {
       "search_context_size_low": 0.01,
       "search_context_size_medium": 0.01,

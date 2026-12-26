@@ -860,7 +860,14 @@ impl PricingService {
 
         let rates = pricing.rates(prompt_tokens(entry));
         let input = entry.input_tokens as f64 * rates.input;
-        let output = entry.output_tokens as f64 * rates.output;
+        // A thinking price above the output price covers the whole reply: Alibaba
+        // lists it as "chain-of-thought + response".
+        let output_rate = if entry.reasoning_tokens > 0 {
+            rates.output.max(rates.reasoning)
+        } else {
+            rates.output
+        };
+        let output = entry.output_tokens as f64 * output_rate;
         let cache_read = entry.cache_read_tokens as f64 * rates.cache_read;
 
         // Cache creation: use TTL-aware pricing only when the entry carries a TTL
@@ -2886,6 +2893,7 @@ web_search_per_request = 0.01
             ("claude-opus-4-20250514", 15.0, 75.0),
             ("claude-sonnet-4-20250514", 3.0, 15.0),
             ("claude-3-7-sonnet-20250219", 3.0, 15.0),
+            ("claude-3-5-haiku-latest", 0.8, 4.0),
             ("gemini-3-pro-preview", 2.0, 12.0),
             ("codex-mini-latest", 1.5, 6.0),
         ] {
@@ -2899,6 +2907,31 @@ web_search_per_request = 0.01
                 (per_million(pricing.output_cost_per_token) - output).abs() < 1e-9,
                 "{key} output"
             );
+        }
+    }
+
+    /// Anthropic bills a 1h cache write at twice the input price. For some models
+    /// LiteLLM had another value, or none, when it removed them.
+    #[test]
+    fn test_vendored_snapshot_prices_claude_1h_cache_writes_at_twice_the_input() {
+        let models = PricingService::snapshot_cache().models;
+        for (key, pricing) in models.iter().filter(|(k, _)| k.starts_with("claude-")) {
+            for (input, write_1h) in [
+                (
+                    pricing.input_cost_per_token,
+                    pricing.cache_creation_input_token_cost_above_1hr,
+                ),
+                (
+                    pricing.input_cost_per_token_above_200k_tokens,
+                    pricing.cache_creation_input_token_cost_above_1hr_above_200k_tokens,
+                ),
+            ] {
+                let (input, write_1h) = (input.unwrap_or(0.0), write_1h.unwrap_or(0.0));
+                assert!(
+                    (write_1h - 2.0 * input).abs() < 1e-12,
+                    "{key}: {write_1h} for an input price of {input}"
+                );
+            }
         }
     }
 
@@ -3396,6 +3429,32 @@ web_search_per_request = 0.01
         let mut entry = make_entry(Some("thinker"), 0, 0, 0, 0, None);
         entry.reasoning_tokens = 1_000;
         assert_cost(&service, &entry, 1_000.0 * 3e-06);
+    }
+
+    #[test]
+    fn test_reply_with_thinking_is_billed_at_a_higher_thinking_price() {
+        let service = service_from_json(
+            r#"{
+                "dashscope/qwen-turbo": {
+                    "input_cost_per_token": 5e-08,
+                    "output_cost_per_token": 2e-07,
+                    "output_cost_per_reasoning_token": 5e-07
+                },
+                "sonar-deep-research": {
+                    "input_cost_per_token": 2e-06,
+                    "output_cost_per_token": 8e-06,
+                    "output_cost_per_reasoning_token": 3e-06
+                }
+            }"#,
+        );
+        let mut entry = make_entry(Some("qwen-turbo"), 0, 1_000, 0, 0, None);
+        assert_cost(&service, &entry, 1_000.0 * 2e-07);
+        entry.reasoning_tokens = 500;
+        assert_cost(&service, &entry, 1_500.0 * 5e-07);
+
+        // A lower thinking price covers only the thinking.
+        entry.model = Some("sonar-deep-research".into());
+        assert_cost(&service, &entry, 1_000.0 * 8e-06 + 500.0 * 3e-06);
     }
 
     #[test]
