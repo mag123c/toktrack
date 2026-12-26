@@ -266,7 +266,7 @@ existing snapshot/cache for that remote.
 > a source lacks an upstream cost, the whole source is marked estimated. A Grok turn that reports no
 > cost of its own is estimated from the pricing table's Grok rates.
 > Pricing works offline via a bundled snapshot when the network is unavailable.
-> Models that LiteLLM has removed from its list are still priced at their last published rates.
+> Most models that LiteLLM has removed from its list are still priced at their last published rates.
 > 1h ephemeral cache writes are billed at their own higher rate, and Claude Code requests made in
 > fast mode (`/fast`) are billed at the provider's fast multiplier. Where a vendor charges more for
 > long prompts (Haiku 5.5 above 100K, Gemini and Grok above 200K, GPT above 272K), the whole request
