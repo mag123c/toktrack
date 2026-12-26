@@ -88,6 +88,8 @@ struct GeminiTokensJsonl {
 /// Parser for Gemini CLI usage data
 pub struct GeminiParser {
     data_dir: PathBuf,
+    /// Second tmp root, used by gemini-cli under the macOS Seatbelt sandbox.
+    sandbox_dir: Option<PathBuf>,
     /// Source label: `"gemini"` for direct use, or `"qwen"` when the dedicated
     /// `QwenParser` reuses this reader for its legacy Gemini-fork logs. Qwen Code
     /// is a Gemini CLI fork with an identical on-disk token format.
@@ -98,7 +100,9 @@ impl GeminiParser {
     /// Create a new parser with default data directory.
     ///
     /// Honors `GEMINI_CLI_HOME` (matches gemini-cli's `paths.ts` behavior),
-    /// falling back to the user's home directory.
+    /// falling back to the user's home directory. Reads `<home>/.gemini/tmp` and
+    /// `<home>/.cache/.gemini/tmp`: sessions split between them when the sandbox
+    /// is turned on and off.
     pub fn new() -> Self {
         let home = super::discovery::first_env_dir(&["GEMINI_CLI_HOME"])
             .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()))
@@ -108,6 +112,7 @@ impl GeminiParser {
             });
         Self {
             data_dir: home.join(".gemini").join("tmp"),
+            sandbox_dir: Some(home.join(".cache").join(".gemini").join("tmp")),
             source: "gemini",
         }
     }
@@ -117,6 +122,7 @@ impl GeminiParser {
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         Self {
             data_dir,
+            sandbox_dir: None,
             source: "gemini",
         }
     }
@@ -124,7 +130,11 @@ impl GeminiParser {
     /// Create a parser with a custom data directory and source label (for testing).
     #[allow(dead_code)]
     pub fn with_data_dir_source(data_dir: PathBuf, source: &'static str) -> Self {
-        Self { data_dir, source }
+        Self {
+            data_dir,
+            sandbox_dir: None,
+            source,
+        }
     }
 
     /// Parse a legacy `.json` (single-object) session file.
@@ -323,7 +333,8 @@ impl CLIParser for GeminiParser {
         &self.data_dir
     }
 
-    /// Representative pattern. Actual collection uses three globs via `collect_files`.
+    /// Representative pattern. Actual collection uses three globs per root via
+    /// `collect_files`.
     fn file_pattern(&self) -> &str {
         "*/chats/session-*.jsonl"
     }
@@ -337,7 +348,10 @@ impl CLIParser for GeminiParser {
             "*/chats/session-*.json",
             "*/chats/*/*.jsonl",
         ];
-        super::glob_patterns_under(&self.data_dir, &patterns)
+        std::iter::once(&self.data_dir)
+            .chain(&self.sandbox_dir)
+            .flat_map(|root| super::glob_patterns_under(root, &patterns))
+            .collect()
     }
 
     /// Gemini CLI's default `general.sessionRetention.maxAge` (on by default
@@ -683,6 +697,39 @@ mod tests {
         assert_eq!(entries.len(), 9);
     }
 
+    /// Write a one-message session for project `name` below the tmp root `root`.
+    fn write_session(root: &Path, name: &str, message_id: &str) -> PathBuf {
+        let project = root.join(name);
+        let chats = project.join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::write(project.join(".project_root"), format!("/work/{name}")).unwrap();
+        let session = chats.join("session-2026-12-20T10-00-00-abcd1234.jsonl");
+        std::fs::write(
+            &session,
+            format!(
+                "{{\"sessionId\":\"s-{name}\"}}\n\
+                 {{\"id\":\"{message_id}\",\"type\":\"gemini\",\"timestamp\":\"2026-12-20T10:00:01Z\",\"tokens\":{{\"input\":10,\"output\":5}}}}\n"
+            ),
+        )
+        .unwrap();
+        session
+    }
+
+    #[test]
+    fn test_with_data_dir_reads_only_that_directory() {
+        let home = tempfile::TempDir::new().unwrap();
+        let plain = write_session(&home.path().join(".gemini/tmp"), "plain", "m1");
+        write_session(&home.path().join(".cache/.gemini/tmp"), "boxed", "m2");
+
+        let root = home.path().join(".gemini/tmp");
+        for parser in [
+            GeminiParser::with_data_dir(root.clone()),
+            GeminiParser::with_data_dir_source(root.clone(), "qwen"),
+        ] {
+            assert_eq!(parser.collect_files(), vec![plain.clone()]);
+        }
+    }
+
     // `GEMINI_CLI_HOME` is process-global; splitting into two `#[test]`s races
     // because cargo runs tests in parallel and each test's restore step can
     // observe the other test's `set_var`. Keep both scenarios in one test so
@@ -699,6 +746,18 @@ mod tests {
 
         std::env::set_var("GEMINI_CLI_HOME", "");
         assert_ne!(GeminiParser::new().data_dir(), Path::new("/.gemini/tmp"));
+
+        // Under macOS Seatbelt the runtime root moves below `<home>/.cache`.
+        let home = tempfile::TempDir::new().unwrap();
+        let plain = write_session(&home.path().join(".gemini/tmp"), "plain", "m1");
+        let sandboxed = write_session(&home.path().join(".cache/.gemini/tmp"), "boxed", "m2");
+        std::env::set_var("GEMINI_CLI_HOME", home.path());
+        let parser = GeminiParser::new();
+        let mut entries = parser.parse_all().unwrap();
+        entries.sort_by(|a, b| a.message_id.cmp(&b.message_id));
+        assert_eq!(parser.collect_files(), vec![plain, sandboxed]);
+        let projects: Vec<_> = entries.iter().map(|e| e.project.as_deref()).collect();
+        assert_eq!(projects, [Some("/work/plain"), Some("/work/boxed")]);
 
         match saved {
             Some(v) => std::env::set_var("GEMINI_CLI_HOME", v),

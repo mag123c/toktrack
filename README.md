@@ -250,9 +250,9 @@ existing snapshot/cache for that remote.
 | Claude Code | ✅ | `~/.claude/projects/` |
 | GitHub Copilot CLI | ✅ | `~/.copilot/session-state/*/events.jsonl` |
 | Codex CLI | ✅ | `~/.codex/sessions/` |
-| Gemini CLI | ✅ | `~/.gemini/tmp/*/chats/` |
-| Qwen Code | ✅ | `~/.qwen/tmp/*/chats/` |
-| OpenCode | ✅ | `~/.local/share/opencode/storage/message/` |
+| Gemini CLI | ✅ | `~/.gemini/tmp/*/chats/`, `~/.cache/.gemini/tmp/*/chats/` |
+| Qwen Code | ✅ | `~/.qwen/projects/*/chats/`, `~/.qwen/projects/*/subagents/` |
+| OpenCode | ✅ | `~/.local/share/opencode/opencode.db` |
 | PI Agent | ✅ | `~/.pi/agent/sessions/` |
 | Antigravity | ✅ | `~/.gemini/antigravity*/conversations/*.db` |
 | Grok CLI | ✅ | `~/.grok/sessions/*/*/updates.jsonl` |
@@ -293,9 +293,9 @@ Each source's data directory can be overridden (matching the upstream CLI's own 
 | `CLAUDE_CONFIG_DIR` | Claude Code (root) | `~/.claude` (+ `/projects`) |
 | `COPILOT_HOME` | GitHub Copilot CLI | `~/.copilot` (+ `/session-state`) |
 | `CODEX_HOME` | Codex CLI (root) | `~/.codex` (+ `/sessions`) |
-| `GEMINI_CLI_HOME` | Gemini CLI (home root) | `~` (+ `/.gemini/tmp`) |
+| `GEMINI_CLI_HOME` | Gemini CLI (home root) | `~` (+ `/.gemini/tmp` and `/.cache/.gemini/tmp`) |
 | `ANTIGRAVITY_GEMINI_DIRS` | Antigravity (extra `.gemini`-style roots, additive; toktrack-specific) | Unset (`:`-separated on Unix, `;`-separated on Windows; each scanned for `antigravity*/conversations/*.db`) |
-| `QWEN_HOME` | Qwen Code | `~/.qwen` (+ `/tmp`) |
+| `QWEN_HOME` | Qwen Code | `~/.qwen` (+ `/projects`, `/tmp`) |
 | `OPENCODE_DATA_DIR` / `XDG_DATA_HOME` | OpenCode | `~/.local/share/opencode` |
 | `PI_CODING_AGENT_SESSION_DIR` (then `PI_AGENT_DIR`) | PI Agent | `~/.pi/agent/sessions` |
 | `GROK_HOME` | Grok CLI | `~/.grok` (+ `/sessions`) |
@@ -331,6 +331,7 @@ Custom pricing (including `web_search` / `web_fetch` per-request rates) can be s
 |-----|-------------------|--------|
 | Claude Code | **30 days** | `cleanupPeriodDays` (default: 30) |
 | Gemini CLI | **30 days** | `sessionRetention` (default: 30d) |
+| Qwen Code | **30 days** (subagent transcripts) | `cleanupPeriodDays` (default: 30) |
 | Codex CLI | Unlimited | size-cap only (`max_bytes`) |
 
 ### toktrack Cache Structure
@@ -351,7 +352,7 @@ Custom pricing (including `web_search` / `web_fetch` per-request rates) can be s
 └── pricing.json                 # LiteLLM pricing (1h TTL)
 ```
 
-Past dates in each `*_daily.json` are kept after the CLI deletes its session files. A normal run recomputes only the days since the previous run; an update that improves counting recomputes every day whose session files still exist. Claude Code and Gemini CLI delete session files after 30 days by default, and Codex session files may be removed to free disk space. For these three, days that old are never replaced by a smaller recount, so your cost history stays in the cache.
+Past dates in each `*_daily.json` are kept after the CLI deletes its session files. A normal run recomputes only the days since the previous run; an update that improves counting recomputes every day whose session files still exist. Claude Code and Gemini CLI delete session files after 30 days by default, Qwen Code does the same with subagent transcripts, and Codex session files may be removed to free disk space. For these four, days that old are never replaced by a smaller recount, so your cost history stays in the cache.
 
 ### See Exactly What's Preserved
 

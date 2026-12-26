@@ -6,7 +6,9 @@
 //! - Codex: `CODEX_HOME` (root; sessions live under `$CODEX_HOME/sessions`, and
 //!   finished ones under `$CODEX_HOME/archived_sessions`)
 //! - Claude: `CLAUDE_CONFIG_DIR` (root; projects under `$CLAUDE_CONFIG_DIR/projects`)
-//! - Gemini: `GEMINI_CLI_HOME` (home root; data under `$GEMINI_CLI_HOME/.gemini/tmp`)
+//! - Gemini: `GEMINI_CLI_HOME` (home root; data under `$GEMINI_CLI_HOME/.gemini/tmp`
+//!   and, from the macOS Seatbelt sandbox, `$GEMINI_CLI_HOME/.cache/.gemini/tmp`)
+//! - Qwen: `QWEN_HOME` (root; data under `projects/` and `tmp/`)
 //! - Antigravity: `GEMINI_CLI_HOME` for the default root (`$GEMINI_CLI_HOME/.gemini`)
 //!   plus toktrack's additive `ANTIGRAVITY_GEMINI_DIRS` OS path list (`:` on Unix,
 //!   `;` on Windows), where each entry acts like `~/.gemini`

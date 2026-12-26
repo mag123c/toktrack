@@ -188,9 +188,9 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 | Claude Code | ✅ | `~/.claude/projects/` |
 | GitHub Copilot CLI | ✅ | `~/.copilot/session-state/*/events.jsonl` |
 | Codex CLI | ✅ | `~/.codex/sessions/` |
-| Gemini CLI | ✅ | `~/.gemini/tmp/*/chats/` |
-| Qwen Code | ✅ | `~/.qwen/tmp/*/chats/` |
-| OpenCode | ✅ | `~/.local/share/opencode/storage/message/` |
+| Gemini CLI | ✅ | `~/.gemini/tmp/*/chats/`, `~/.cache/.gemini/tmp/*/chats/` |
+| Qwen Code | ✅ | `~/.qwen/projects/*/chats/`, `~/.qwen/projects/*/subagents/` |
+| OpenCode | ✅ | `~/.local/share/opencode/opencode.db` |
 | PI Agent | ✅ | `~/.pi/agent/sessions/` |
 | Antigravity | ✅ | `~/.gemini/antigravity*/conversations/*.db` |
 | Grok CLI | ✅ | `~/.grok/sessions/*/*/updates.jsonl` |
@@ -227,9 +227,9 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 | `CLAUDE_CONFIG_DIR` | Claude Code (루트) | `~/.claude` (+ `/projects`) |
 | `COPILOT_HOME` | GitHub Copilot CLI | `~/.copilot` (+ `/session-state`) |
 | `CODEX_HOME` | Codex CLI (루트) | `~/.codex` (+ `/sessions`) |
-| `GEMINI_CLI_HOME` | Gemini CLI (홈 루트) | `~` (+ `/.gemini/tmp`) |
+| `GEMINI_CLI_HOME` | Gemini CLI (홈 루트) | `~` (+ `/.gemini/tmp`, `/.cache/.gemini/tmp`) |
 | `ANTIGRAVITY_GEMINI_DIRS` | Antigravity (추가 `.gemini` 동급 루트, 기본 경로에 합산 · toktrack 전용) | 미설정 (Unix `:`, Windows `;` 구분; 각 경로 아래 `antigravity*/conversations/*.db` 탐색) |
-| `QWEN_HOME` | Qwen Code | `~/.qwen` (+ `/tmp`) |
+| `QWEN_HOME` | Qwen Code | `~/.qwen` (+ `/projects`, `/tmp`) |
 | `OPENCODE_DATA_DIR` / `XDG_DATA_HOME` | OpenCode | `~/.local/share/opencode` |
 | `PI_CODING_AGENT_SESSION_DIR` (이후 `PI_AGENT_DIR`) | PI Agent | `~/.pi/agent/sessions` |
 | `GROK_HOME` | Grok CLI | `~/.grok` (+ `/sessions`) |
@@ -264,6 +264,7 @@ export CLAUDE_CONFIG_DIR="/path/to/.claude"
 |-----|----------------|------|
 | Claude Code | **30일** | `cleanupPeriodDays` (기본값: 30) |
 | Gemini CLI | **30일** | `sessionRetention` (기본값: 30d) |
+| Qwen Code | **30일** (하위 에이전트 기록) | `cleanupPeriodDays` (기본값: 30) |
 | Codex CLI | 무제한 | 용량 제한만 (`max_bytes`) |
 
 ### toktrack 캐시 구조
@@ -284,7 +285,7 @@ export CLAUDE_CONFIG_DIR="/path/to/.claude"
 └── pricing.json                 # LiteLLM 가격 정보 (1시간 TTL)
 ```
 
-각 `*_daily.json`의 지난 날짜 데이터는 CLI가 세션 파일을 삭제한 뒤에도 유지됩니다. 평소에는 이전 실행 이후의 날짜만 재계산하고, 집계 방식을 개선한 업데이트 후에는 세션 파일이 남아 있는 모든 날짜를 재계산합니다. Claude Code와 Gemini CLI는 기본적으로 30일이 지난 세션 파일을 삭제하고, Codex 세션 파일은 디스크 공간을 확보하려고 지울 수 있습니다. 그래서 이 세 CLI의 30일 이상 지난 날짜는 더 작은 재계산 결과로 대체되지 않으며, 비용 기록이 캐시에 그대로 남습니다.
+각 `*_daily.json`의 지난 날짜 데이터는 CLI가 세션 파일을 삭제한 뒤에도 유지됩니다. 평소에는 이전 실행 이후의 날짜만 재계산하고, 집계 방식을 개선한 업데이트 후에는 세션 파일이 남아 있는 모든 날짜를 재계산합니다. Claude Code와 Gemini CLI는 기본적으로 30일이 지난 세션 파일을 삭제하고, Qwen Code는 하위 에이전트 기록을 같은 방식으로 삭제하며, Codex 세션 파일은 디스크 공간을 확보하려고 지울 수 있습니다. 그래서 이 네 CLI의 30일 이상 지난 날짜는 더 작은 재계산 결과로 대체되지 않으며, 비용 기록이 캐시에 그대로 남습니다.
 
 ### 무엇이 보존됐는지 직접 확인
 

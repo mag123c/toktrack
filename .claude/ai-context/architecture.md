@@ -50,8 +50,9 @@ trait CLIParser: Send + Sync {
 |--------|--------|----------|--------|
 | ClaudeCodeParser | JSONL | ~/.claude/projects/ | ✅ |
 | CodexParser | JSONL | ~/.codex/{sessions,archived_sessions}/ | ✅ |
-| GeminiParser | JSON + JSONL | ~/.gemini/tmp/*/chats/ | ✅ |
-| GeminiParser (qwen) | JSON + JSONL | ~/.qwen/tmp/*/chats/ | ✅ Qwen Code (Gemini fork, source="qwen") |
+| GeminiParser | JSON + JSONL | ~/.gemini/tmp/*/chats/ (+ ~/.cache/.gemini/tmp/*/chats/) | ✅ (second root holds macOS Seatbelt sandbox sessions) |
+| QwenParser | JSONL | ~/.qwen/projects/*/{chats,chats/archive,subagents/*}/ | ✅ (subagent lines name no model → `agent-<id>.meta.json`; dedup by line `uuid`, model and token counts so forked copies count once) |
+| GeminiParser (qwen) | JSON + JSONL | ~/.qwen/tmp/*/chats/ | ✅ Qwen Code ≤ 0.17 (Gemini fork, source="qwen"), read through QwenParser |
 | OpenCodeParser | SQLite (v1 `message` + v2 `session_message`) + JSON fallback | ~/.local/share/opencode/{opencode.db, storage/message/} | ✅ (v2 rows read first and deduplicated against migrated v1 rows by (message, session); v2 counts `assistant` and `compaction` rows; rows are parsed as they stream, since v2 `data` embeds the full response) |
 | PiAgentParser | JSONL | ~/.pi/agent/sessions/ | ✅ |
 | AntigravityParser | SQLite + protobuf blobs | ~/.gemini/antigravity*/conversations/*.db (+ `ANTIGRAVITY_GEMINI_DIRS`) | ✅ (gen_metadata → ChatModelMetadata/ModelUsageStats; ts = chat_start.created_at, else steps[last_step_index+1].created_at; recent = max(db, db-wal) mtime) |
