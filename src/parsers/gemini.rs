@@ -340,6 +340,12 @@ impl CLIParser for GeminiParser {
         super::glob_patterns_under(&self.data_dir, &patterns)
     }
 
+    /// Gemini CLI's default `general.sessionRetention.maxAge` (on by default
+    /// since March 2026).
+    fn log_retention_days(&self) -> Option<i64> {
+        Some(30)
+    }
+
     fn parse_file(&self, path: &Path) -> Result<Vec<UsageEntry>> {
         match path.extension().and_then(|s| s.to_str()) {
             Some("jsonl") => self.parse_jsonl(path),

@@ -263,7 +263,7 @@ export CLAUDE_CONFIG_DIR="/path/to/.claude"
 | CLI | 기본 보존 기간 | 정책 |
 |-----|----------------|------|
 | Claude Code | **30일** | `cleanupPeriodDays` (기본값: 30) |
-| Gemini CLI | 무제한 | opt-in `sessionRetention` |
+| Gemini CLI | **30일** | `sessionRetention` (기본값: 30d) |
 | Codex CLI | 무제한 | 용량 제한만 (`max_bytes`) |
 
 ### toktrack 캐시 구조
@@ -284,7 +284,7 @@ export CLAUDE_CONFIG_DIR="/path/to/.claude"
 └── pricing.json                 # LiteLLM 가격 정보 (1시간 TTL)
 ```
 
-각 `*_daily.json`의 지난 날짜 데이터는 **불변**입니다 — 한번 집계된 날의 결과는 수정되지 않습니다. 현재 날짜만 매 실행마다 재계산됩니다. 따라서 Claude Code가 30일 후 세션 파일을 삭제하더라도, 캐시에 비용 기록이 그대로 남습니다.
+각 `*_daily.json`의 지난 날짜 데이터는 CLI가 세션 파일을 삭제한 뒤에도 유지됩니다. 평소에는 이전 실행 이후의 날짜만 재계산하고, 집계 방식을 개선한 업데이트 후에는 세션 파일이 남아 있는 모든 날짜를 재계산합니다. Claude Code와 Gemini CLI는 기본적으로 30일이 지난 세션 파일을 삭제하므로, 그만큼 오래된 날짜는 더 작은 재계산 결과로 대체되지 않으며 비용 기록이 캐시에 그대로 남습니다.
 
 ### 무엇이 보존됐는지 직접 확인
 
