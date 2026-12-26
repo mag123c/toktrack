@@ -25379,6 +25379,31 @@
     "output_cost_per_token": 2.5e-6,
     "input_cost_per_token_priority": 1.05e-6
   },
+  "moonshot/kimi-k2-0711-preview": {
+    "input_cost_per_token": 6e-7,
+    "output_cost_per_token": 2.5e-6,
+    "cache_read_input_token_cost": 1.5e-7
+  },
+  "moonshot/kimi-k2-0905-preview": {
+    "input_cost_per_token": 6e-7,
+    "output_cost_per_token": 2.5e-6,
+    "cache_read_input_token_cost": 1.5e-7
+  },
+  "moonshot/kimi-k2-thinking": {
+    "input_cost_per_token": 6e-7,
+    "output_cost_per_token": 2.5e-6,
+    "cache_read_input_token_cost": 1.5e-7
+  },
+  "moonshot/kimi-k2-thinking-turbo": {
+    "input_cost_per_token": 1.15e-6,
+    "output_cost_per_token": 8e-6,
+    "cache_read_input_token_cost": 1.5e-7
+  },
+  "moonshot/kimi-k2-turbo-preview": {
+    "input_cost_per_token": 1.15e-6,
+    "output_cost_per_token": 8e-6,
+    "cache_read_input_token_cost": 1.5e-7
+  },
   "moonshot/kimi-k2.5": {
     "input_cost_per_token": 6e-7,
     "output_cost_per_token": 3e-6,
