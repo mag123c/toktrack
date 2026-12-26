@@ -682,8 +682,6 @@ impl CodexParser {
                     {
                         continue;
                     }
-                    // A request settles its turn's tier, recorded or not.
-                    chosen_speed.get_or_insert(speed);
 
                     // Normalize: input_tokens = non-cached only (Claude convention).
                     // Cache writes are part of the input, so they never add to it.
@@ -1242,6 +1240,8 @@ mod tests {
             [Fast, Fast, Fast, Ultrafast, Fast, Standard]
         );
 
+        // Codex 0.152 to 0.162 wrote no settings when a session's first turn
+        // began, so a compaction can be the first to record that turn's tier.
         let first_recorded_after_a_request = [
             turn(),
             request(1),
@@ -1252,7 +1252,7 @@ mod tests {
         ];
         assert_eq!(
             speeds(&first_recorded_after_a_request),
-            [Standard, Standard, Ultrafast]
+            [Standard, Ultrafast, Ultrafast]
         );
     }
 
