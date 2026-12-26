@@ -78,8 +78,9 @@ fn normalize_model_keys(models: HashMap<String, ModelUsage>) -> HashMap<String, 
 /// (agy 1.5.12+) generations from their steps instead of the DB mtime. v24
 /// backfills Codex rollouts compressed to `.jsonl.zst`. v25 deduplicates Codex
 /// fork replays across rollout files. v26 prices past days by the published
-/// rules (whole-request long-prompt rates, service tiers, Qwen ranges, retired,
-/// Qwen and Grok models) and backfills sessions CLIs moved elsewhere (Qwen Code
+/// rules (whole-request long-prompt rates, service tiers, Codex cache writes,
+/// US-only inference, dated price changes, Qwen ranges, and retired, Qwen and
+/// Grok models) and backfills sessions CLIs moved elsewhere (Qwen Code
 /// subagents and archives, Gemini CLI sandbox).
 const CACHE_VERSION: u32 = 26;
 

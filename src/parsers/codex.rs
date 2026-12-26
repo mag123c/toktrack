@@ -278,6 +278,10 @@ impl CodexParser {
             None => return ParseResult::Skip,
         };
 
+        if payload_type == "task_started" {
+            return ParseResult::TurnStarted;
+        }
+
         if payload_type == "thread_settings_applied" {
             // Settings are snapshots. Missing, null, or unknown tiers must clear
             // an earlier tier rather than silently carrying it forward.
@@ -330,6 +334,7 @@ impl CodexParser {
 /// Result of parsing a single line
 enum ParseResult {
     Skip,
+    TurnStarted,
     Speed(Speed),
     TurnContext {
         model: Option<String>,
@@ -567,6 +572,11 @@ impl CodexParser {
         let mut entries: Vec<UsageEntry> = Vec::new();
         let mut current_model: Option<String> = None;
         let mut speed = Speed::Standard;
+        // A running turn keeps the tier it started with, so a tier recorded after
+        // the turn's first request waits here for the next turn.
+        let mut next_speed: Option<Speed> = None;
+        // Whether the running turn has made a request; `None` before any turn.
+        let mut turn_has_request: Option<bool> = None;
         let mut primary_session: Option<String> = None;
         let mut session_id: Option<String> = None;
         let mut fork_edges: ForkEdges = Vec::new();
@@ -595,6 +605,13 @@ impl CodexParser {
             let mut line_bytes = line.into_bytes();
             match self.parse_line(&mut line_bytes) {
                 ParseResult::Skip => {}
+                ParseResult::TurnStarted => {
+                    speed = next_speed.take().unwrap_or(speed);
+                    turn_has_request = Some(false);
+                }
+                ParseResult::Speed(tier) if turn_has_request == Some(true) => {
+                    next_speed = Some(tier);
+                }
                 ParseResult::Speed(tier) => speed = tier,
                 ParseResult::TurnContext { model, cwd } => {
                     if model.is_some() {
@@ -663,12 +680,12 @@ impl CodexParser {
                     {
                         continue;
                     }
+                    turn_has_request = turn_has_request.map(|_| true);
 
-                    // Normalize: input_tokens = non-cached only (Claude convention)
-                    let non_cached_input = delta
-                        .input_tokens
-                        .saturating_sub(delta.cached_input_tokens)
-                        .saturating_sub(delta.cache_write_input_tokens);
+                    // Normalize: input_tokens = non-cached only (Claude convention).
+                    // Cache writes are part of the input, so they never add to it.
+                    let uncached = delta.input_tokens.saturating_sub(delta.cached_input_tokens);
+                    let cache_write = delta.cache_write_input_tokens.min(uncached);
 
                     // Snapshot identity (total + delta). `parse_and_dedup` scopes
                     // it to the fork tree's root session, so a fork's replay of
@@ -693,10 +710,10 @@ impl CodexParser {
                         },
                         timestamp: data.timestamp,
                         model: current_model.clone(),
-                        input_tokens: non_cached_input,
+                        input_tokens: uncached - cache_write,
                         output_tokens: delta.output_tokens,
                         cache_read_tokens: delta.cached_input_tokens,
-                        cache_creation_tokens: delta.cache_write_input_tokens,
+                        cache_creation_tokens: cache_write,
                         reasoning_tokens: 0,
                         cache_creation_5m_tokens: 0,
                         cache_creation_1h_tokens: 0,
@@ -1159,6 +1176,65 @@ mod tests {
     }
 
     #[test]
+    fn test_codex_tier_chosen_during_a_turn_applies_from_the_next_turn() {
+        use serde_json::json;
+        use Speed::{Fast, Standard, Ultrafast};
+        let event = |payload: serde_json::Value| {
+            json!({"type":"event_msg", "timestamp":"2026-09-20T00:00:00Z", "payload":payload})
+                .to_string()
+        };
+        let turn = || event(json!({"type":"task_started"}));
+        let tier = |tier: &str| {
+            event(
+                json!({"type":"thread_settings_applied", "thread_settings":{"service_tier":tier}}),
+            )
+        };
+        let request = |n: u64| {
+            let usage = |n: u64| json!({"input_tokens":n * 100, "output_tokens":n * 10});
+            event(
+                json!({"type":"token_count", "info":{"total_token_usage":usage(n), "last_token_usage":usage(1)}}),
+            )
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let lines = [
+            turn(),
+            // The tier a turn starts with is written after the turn begins.
+            tier("priority"),
+            request(1),
+            tier("ultrafast"),
+            request(2),
+            // Compaction writes the settings again.
+            tier("ultrafast"),
+            request(3),
+            event(json!({"type":"task_complete"})),
+            turn(),
+            request(4),
+            tier("default"),
+            request(5),
+            event(json!({"type":"turn_aborted"})),
+            tier("priority"),
+            turn(),
+            // The previous turn's snapshot, written once more.
+            request(5),
+            tier("default"),
+            request(6),
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+
+        let entries = CodexParser::with_data_dir(temp.path().into())
+            .parse_file(&path)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.price_modifiers.speed)
+                .collect::<Vec<_>>(),
+            [Fast, Fast, Fast, Ultrafast, Ultrafast, Standard]
+        );
+    }
+
+    #[test]
     fn test_codex_fast_unknown_settings_clear_previous_tier() {
         use serde_json::json;
         let temp = tempfile::tempdir().unwrap();
@@ -1232,6 +1308,14 @@ mod tests {
             entries[0].request_id.as_deref(),
             Some("codex:1000:600:50:0:1050:1000:600:50:0")
         );
+    }
+
+    #[test]
+    fn test_codex_cache_writes_never_exceed_the_uncached_input() {
+        let turn = (1_000, 800, 600, 50);
+        let entries = parse_dir(&[("s.jsonl", cache_usage_line(turn, Some(turn)))]);
+
+        assert_eq!(token_split(&entries[0]), (0, 800, 200, 50, 1_050));
     }
 
     #[test]

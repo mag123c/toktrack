@@ -278,14 +278,16 @@ existing snapshot/cache for that remote.
 
 > Codex service tier costs follow the `thread_settings_applied.thread_settings.service_tier`
 > snapshots a session recorded: `priority` (and legacy `fast`), `ultrafast` and `flex` are each
-> billed at that tier's published rate, and a missing or unknown tier uses Standard. That event
-> is the only place Codex writes the tier, and many sessions contain none of them, so usage with
-> no tier on file stays Standard rather than inheriting today's local config. Expect tier pricing
-> to show up only for the sessions that recorded it, not for every session you ran in that tier.
-> The multiplier comes from LiteLLM's price for the model in that tier, and a model with no
-> published rate for the tier stays at Standard. These are dollar cost estimates, not ChatGPT
-> credit balances. Upgrading recalculates dates with available logs while preserving cached
-> history whose logs are no longer available.
+> billed at that tier's published rate, and a missing or unknown tier uses Standard. A tier you
+> change while a turn is running applies from the next turn, as in Codex. That event is the only
+> place Codex writes the tier, and many sessions contain none of them, so usage with no tier on
+> file stays Standard rather than inheriting today's local config. Expect tier pricing to show up
+> only for the sessions that recorded it, not for every session you ran in that tier. The
+> multiplier comes from LiteLLM's price for the model in that tier, and a model with no published
+> rate for the tier stays at Standard. Codex cache writes count as cache tokens, not input, and are
+> billed at the model's cache write rate. These are dollar cost estimates, not ChatGPT credit
+> balances. Upgrading recalculates dates with available logs while preserving cached history whose
+> logs are no longer available.
 
 ### Environment Variables
 
