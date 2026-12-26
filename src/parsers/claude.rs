@@ -1,6 +1,6 @@
 //! Claude Code JSONL parser
 
-use crate::types::{Result, ToktrackError, UsageEntry};
+use crate::types::{PriceModifiers, Result, Speed, ToktrackError, UsageEntry};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::collections::hash_map::Entry;
@@ -54,6 +54,9 @@ struct ClaudeUsage<'a> {
     /// "standard" or "fast" — fast mode bills at the provider's fast multiplier.
     #[serde(borrow)]
     speed: Option<&'a str>,
+    /// "us" marks US-only inference, which bills at the provider's multiplier.
+    #[serde(borrow)]
+    inference_geo: Option<&'a str>,
 }
 
 /// Parser for Claude Code usage data
@@ -116,7 +119,14 @@ impl ClaudeCodeParser {
         let tool_use = usage.server_tool_use.as_ref();
 
         Some(UsageEntry {
-            fast_speed: usage.speed == Some("fast"),
+            price_modifiers: PriceModifiers {
+                speed: if usage.speed == Some("fast") {
+                    Speed::Fast
+                } else {
+                    Speed::Standard
+                },
+                us_only: usage.inference_geo == Some("us"),
+            },
             timestamp,
             model: message.model.map(String::from),
             input_tokens: usage.input_tokens,
@@ -854,7 +864,11 @@ mod tests {
 
         let entry = parser.parse_line(&mut bytes).unwrap();
 
-        assert!(entry.fast_speed, "speed=fast must mark the entry");
+        assert_eq!(
+            entry.price_modifiers.speed,
+            Speed::Fast,
+            "speed=fast must mark the entry"
+        );
     }
 
     #[test]
@@ -865,6 +879,44 @@ mod tests {
 
         let entry = parser.parse_line(&mut bytes).unwrap();
 
-        assert!(!entry.fast_speed);
+        assert_eq!(entry.price_modifiers.speed, Speed::Standard);
+    }
+
+    #[test]
+    fn test_claude_parses_us_only_inference() {
+        let parser = ClaudeCodeParser::with_data_dir(PathBuf::from("/tmp"));
+        for (geo, us_only) in [
+            (r#","inference_geo":"us""#, true),
+            (r#","inference_geo":"global""#, false),
+            (r#","inference_geo":"not_available""#, false),
+            (r#","inference_geo":null"#, false),
+            ("", false),
+        ] {
+            let line = format!(
+                r#"{{"type":"assistant","timestamp":"2026-08-18T10:00:00.000Z","message":{{"model":"claude-opus-5","id":"msg-geo","usage":{{"input_tokens":10,"output_tokens":5{geo}}}}}}}"#
+            );
+            let entry = parser.parse_line(&mut line.into_bytes()).unwrap();
+
+            let expected = PriceModifiers {
+                speed: Speed::Standard,
+                us_only,
+            };
+            assert_eq!(entry.price_modifiers, expected, "{geo}");
+        }
+    }
+
+    #[test]
+    fn test_claude_parses_fast_us_only_request() {
+        let parser = ClaudeCodeParser::with_data_dir(PathBuf::from("/tmp"));
+        let line = r#"{"type":"assistant","timestamp":"2026-08-18T10:00:00.000Z","message":{"model":"claude-opus-5","id":"msg-fast-us","usage":{"input_tokens":10,"output_tokens":5,"speed":"fast","inference_geo":"us"}}}"#;
+        let mut bytes = line.as_bytes().to_vec();
+
+        let entry = parser.parse_line(&mut bytes).unwrap();
+
+        let expected = PriceModifiers {
+            speed: Speed::Fast,
+            us_only: true,
+        };
+        assert_eq!(entry.price_modifiers, expected);
     }
 }

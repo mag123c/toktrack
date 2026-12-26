@@ -77,8 +77,12 @@ fn normalize_model_keys(models: HashMap<String, ModelUsage>) -> HashMap<String, 
 /// subagents inheriting their parent session's. v23 re-dates Antigravity
 /// (agy 1.5.12+) generations from their steps instead of the DB mtime. v24
 /// backfills Codex rollouts compressed to `.jsonl.zst`. v25 deduplicates Codex
-/// fork replays across rollout files.
-const CACHE_VERSION: u32 = 25;
+/// fork replays across rollout files. v26 prices past days by the published
+/// rules (whole-request long-prompt rates, service tiers, Codex cache writes,
+/// US-only inference, dated price changes, Qwen ranges, retired models, and the
+/// Qwen, Grok, GLM, Kimi and MiniMax names) and backfills sessions CLIs moved
+/// elsewhere (Qwen Code subagents and archives, Gemini CLI sandbox).
+const CACHE_VERSION: u32 = 26;
 
 /// Margin subtracted from `updated_at` before taking its local date.
 /// `updated_at` is stamped when the cache is saved, after parsing, so a run that
@@ -408,7 +412,7 @@ mod tests {
         cost: Option<f64>,
     ) -> UsageEntry {
         UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: Utc.with_ymd_and_hms(year, month, day, 12, 0, 0).unwrap(),
             model: model.map(String::from),
             input_tokens: input,
@@ -486,7 +490,7 @@ mod tests {
 
         let entries = vec![
             UsageEntry {
-                fast_speed: false,
+                price_modifiers: Default::default(),
                 timestamp: yesterday.and_hms_opt(12, 0, 0).unwrap().and_utc(),
                 model: Some("claude".to_string()),
                 input_tokens: 100,
@@ -507,7 +511,7 @@ mod tests {
                 project: None,
             },
             UsageEntry {
-                fast_speed: false,
+                price_modifiers: Default::default(),
                 timestamp: today.and_hms_opt(12, 0, 0).unwrap().and_utc(),
                 model: Some("claude".to_string()),
                 input_tokens: 200,
@@ -597,7 +601,7 @@ mod tests {
         fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
 
         let entries = vec![UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: today.and_hms_opt(12, 0, 0).unwrap().and_utc(),
             model: Some("claude".to_string()),
             input_tokens: 100,
@@ -672,7 +676,7 @@ mod tests {
         fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
 
         let entries = vec![UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: today.and_hms_opt(15, 0, 0).unwrap().and_utc(),
             model: Some("claude".to_string()),
             input_tokens: 200,
@@ -1230,13 +1234,18 @@ mod tests {
         assert!(!service.is_version_current("opencode"));
     }
 
-    /// Cache one day holding `cached` input tokens, recompute it from an entry
-    /// holding `recomputed`, and return the day's resulting input tokens.
-    fn recompute_day(age_days: i64, retention: Option<i64>, cached: u64, recomputed: u64) -> u64 {
+    /// Cache one day from the `cached` (input tokens, cost), recompute it from
+    /// `recomputed`, and return the resulting summary of the day.
+    fn recompute_summary(
+        age_days: i64,
+        retention: Option<i64>,
+        cached: (u64, Option<f64>),
+        recomputed: (u64, Option<f64>),
+    ) -> DailySummary {
         let (service, _temp) = create_test_service();
         let date = Local::now().date_naive() - chrono::Duration::days(age_days);
-        let entry = |input| {
-            let mut e = make_entry(2024, 1, 1, Some("claude"), input, 1, None);
+        let entry = |(input, cost)| {
+            let mut e = make_entry(2024, 1, 1, Some("claude"), input, 1, cost);
             e.timestamp = Local
                 .from_local_datetime(&date.and_hms_opt(12, 0, 0).unwrap())
                 .unwrap()
@@ -1244,11 +1253,17 @@ mod tests {
             e
         };
         service.load_or_compute("s", &[entry(cached)]).unwrap();
-        let (result, _) = service
+        let (mut result, _) = service
             .load_or_compute_with_staleness("s", &[entry(recomputed)], false, retention)
             .unwrap();
         assert_eq!(result.len(), 1);
-        result[0].total_input_tokens
+        result.remove(0)
+    }
+
+    /// The day's input tokens after [`recompute_summary`].
+    fn recompute_day(age_days: i64, retention: Option<i64>, cached: u64, recomputed: u64) -> u64 {
+        recompute_summary(age_days, retention, (cached, None), (recomputed, None))
+            .total_input_tokens
     }
 
     #[test]
@@ -1286,5 +1301,13 @@ mod tests {
         assert_eq!(recompute_day(45, Some(30), 10, 1000), 1000);
         // Sources that never delete logs may lower any day.
         assert_eq!(recompute_day(45, None, 1000, 10), 10);
+    }
+
+    #[test]
+    fn test_corrected_price_reaches_an_old_day_with_the_same_tokens() {
+        for cost in [2.5, 0.5] {
+            let day = recompute_summary(45, Some(30), (1000, Some(1.0)), (1000, Some(cost)));
+            assert_eq!(day.total_cost_usd, cost);
+        }
     }
 }

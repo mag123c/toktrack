@@ -344,7 +344,7 @@ fn decode_entry(
     };
 
     Some(UsageEntry {
-        fast_speed: false,
+        price_modifiers: Default::default(),
         timestamp,
         model,
         // `input_tokens` is already the non-cached input (cache reads are a
