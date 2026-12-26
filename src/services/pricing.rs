@@ -17,13 +17,18 @@ const LITELLM_PRICING_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 
 /// Vendored offline pricing fallback (trimmed LiteLLM snapshot — only the fields
-/// `ModelPricing` reads). Used when there is no live fetch and no on-disk cache,
-/// so first-run-offline still prices instead of reporting $0. Regenerate by
-/// trimming `model_prices_and_context_window.json` to `ModelPricing`'s fields.
+/// `ModelPricing` reads, plus the last listed price of retired models). Used when
+/// there is no live fetch and no on-disk cache, so first-run-offline still prices
+/// instead of reporting $0, and to complete the live table. Regenerate with the
+/// `gen_pricing_snapshot` tool.
 const PRICING_SNAPSHOT_JSON: &str = include_str!("../../assets/pricing_snapshot.json");
 
 /// Cache TTL in seconds (1 hour)
 const CACHE_TTL_SECS: i64 = 3600;
+
+/// Bump when a `ModelPricing` field or the way the table is filled changes, so a
+/// cache written by another build is refetched instead of reused.
+const PRICING_CACHE_VERSION: u32 = 2;
 
 /// HTTP request timeout in seconds
 const REQUEST_TIMEOUT_SECS: u64 = 10;
@@ -52,6 +57,10 @@ impl SearchContextCost {
 /// Pricing information for a model
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModelPricing {
+    /// Set on rows that hold nothing but a pointer to another row. Read by
+    /// `resolve_aliases`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,8 +69,9 @@ pub struct ModelPricing {
     pub cache_read_input_token_cost: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_token_cost: Option<f64>,
-    // Tiered pricing fields. A model carries at most one breakpoint per token
-    // kind; LiteLLM uses 128k / 200k / 256k / 272k variants.
+    // Long-prompt breakpoints. Above one, the whole request bills at its rates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_token_above_100k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token_above_128k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +81,10 @@ pub struct ModelPricing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token_above_272k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_token_above_512k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cost_per_token_above_100k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token_above_128k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token_above_200k_tokens: Option<f64>,
@@ -79,16 +93,28 @@ pub struct ModelPricing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token_above_272k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cost_per_token_above_512k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_token_cost_above_100k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_token_cost_above_200k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_token_cost_above_272k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_token_cost_above_512k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_token_cost_above_100k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_token_cost_above_200k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_token_cost_above_272k_tokens: Option<f64>,
     // 1h ephemeral cache writes. LiteLLM prices the longer TTL under its own
-    // `_above_1hr` keys (Claude Code writes 1h caches by default), with an
-    // optional 200k breakpoint on top.
+    // `_above_1hr` keys (Claude Code writes 1h caches by default), with
+    // optional long-prompt breakpoints on top.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_token_cost_above_1hr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_token_cost_above_1hr_above_100k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_token_cost_above_1hr_above_200k_tokens: Option<f64>,
     // Cache TTL-specific pricing (for Bedrock/Vertex)
@@ -113,6 +139,59 @@ pub struct ModelPricing {
         skip_serializing_if = "Option::is_none"
     )]
     pub provider_specific_entry: Option<HashMap<String, f64>>,
+    /// OpenAI's Fast rate; its ratio to the input rate is the Fast multiplier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_token_priority: Option<f64>,
+    /// Qwen's explicit-cache read rate, which Qwen Code uses by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_cache_read_input_token_cost: Option<f64>,
+    /// Rates by prompt length, the only prices many Qwen entries carry.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_price_tiers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tiered_pricing: Option<Vec<PriceTier>>,
+}
+
+/// One element of LiteLLM's `tiered_pricing`, covering prompts of
+/// `range[0] < tokens <= range[1]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PriceTier {
+    pub range: [f64; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_token: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cost_per_token: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cost_per_reasoning_token: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_token_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_cache_read_input_token_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_token_cost: Option<f64>,
+}
+
+/// Per-token rates that apply to one request.
+struct Rates {
+    input: f64,
+    output: f64,
+    reasoning: f64,
+    cache_read: f64,
+    cache_write: f64,
+    /// `None` when the model publishes no separate 1h cache-write price.
+    cache_write_1h: Option<f64>,
+}
+
+/// The rate of the highest breakpoint the prompt is over, else the base rate.
+/// `above` is in ascending threshold order.
+fn rate_over(prompt_tokens: u64, base: Option<f64>, above: &[(u64, Option<f64>)]) -> Option<f64> {
+    above
+        .iter()
+        .rev()
+        .find_map(|&(threshold, rate)| rate.filter(|_| prompt_tokens > threshold))
+        .or(base)
 }
 
 impl ModelPricing {
@@ -127,12 +206,132 @@ impl ModelPricing {
             || self.cache_creation_input_token_cost.is_some()
             || self.cache_creation_input_token_cost_above_1hr.is_some()
             || self.output_cost_per_reasoning_token.is_some()
+            || self.tiered_pricing.is_some()
             || self
                 .search_context_cost_per_query
                 .as_ref()
                 .and_then(SearchContextCost::per_query_cost)
                 .is_some()
     }
+
+    /// Rates for a request whose prompt (input, cache reads and cache writes) is
+    /// `prompt_tokens` long. An unpublished cache rate means no discount, so it
+    /// bills as input.
+    fn rates(&self, prompt_tokens: u64) -> Rates {
+        // The last tier also covers prompts past its end.
+        let tier = self.tiered_pricing.as_ref().and_then(|tiers| {
+            tiers
+                .iter()
+                .find(|t| prompt_tokens as f64 <= t.range[1])
+                .or(tiers.last())
+        });
+        let (input, output, reasoning, cache_read, cache_write, cache_write_1h) = match tier {
+            Some(t) => (
+                t.input_cost_per_token,
+                t.output_cost_per_token,
+                t.output_cost_per_reasoning_token
+                    .or(self.output_cost_per_reasoning_token),
+                t.explicit_cache_read_input_token_cost
+                    .or(t.cache_read_input_token_cost),
+                t.cache_creation_input_token_cost,
+                None,
+            ),
+            None => {
+                let over =
+                    |base, above: &[(u64, Option<f64>)]| rate_over(prompt_tokens, base, above);
+                (
+                    over(
+                        self.input_cost_per_token,
+                        &[
+                            (100_000, self.input_cost_per_token_above_100k_tokens),
+                            (128_000, self.input_cost_per_token_above_128k_tokens),
+                            (200_000, self.input_cost_per_token_above_200k_tokens),
+                            (256_000, self.input_cost_per_token_above_256k_tokens),
+                            (272_000, self.input_cost_per_token_above_272k_tokens),
+                            (512_000, self.input_cost_per_token_above_512k_tokens),
+                        ],
+                    ),
+                    over(
+                        self.output_cost_per_token,
+                        &[
+                            (100_000, self.output_cost_per_token_above_100k_tokens),
+                            (128_000, self.output_cost_per_token_above_128k_tokens),
+                            (200_000, self.output_cost_per_token_above_200k_tokens),
+                            (256_000, self.output_cost_per_token_above_256k_tokens),
+                            (272_000, self.output_cost_per_token_above_272k_tokens),
+                            (512_000, self.output_cost_per_token_above_512k_tokens),
+                        ],
+                    ),
+                    self.output_cost_per_reasoning_token,
+                    self.explicit_cache_read_input_token_cost.or_else(|| {
+                        over(
+                            self.cache_read_input_token_cost,
+                            &[
+                                (100_000, self.cache_read_input_token_cost_above_100k_tokens),
+                                (200_000, self.cache_read_input_token_cost_above_200k_tokens),
+                                (272_000, self.cache_read_input_token_cost_above_272k_tokens),
+                                (512_000, self.cache_read_input_token_cost_above_512k_tokens),
+                            ],
+                        )
+                    }),
+                    over(
+                        self.cache_creation_input_token_cost,
+                        &[
+                            (100_000, self.cache_creation_input_token_cost_above_100k_tokens),
+                            (200_000, self.cache_creation_input_token_cost_above_200k_tokens),
+                            (272_000, self.cache_creation_input_token_cost_above_272k_tokens),
+                        ],
+                    ),
+                    self.cache_creation_input_token_cost_above_1hr
+                        .and_then(|base| {
+                            over(
+                                Some(base),
+                                &[
+                                    (
+                                        100_000,
+                                        self.cache_creation_input_token_cost_above_1hr_above_100k_tokens,
+                                    ),
+                                    (
+                                        200_000,
+                                        self.cache_creation_input_token_cost_above_1hr_above_200k_tokens,
+                                    ),
+                                ],
+                            )
+                        }),
+                )
+            }
+        };
+        let input = input.unwrap_or(0.0);
+        let output = output.unwrap_or(0.0);
+        Rates {
+            input,
+            output,
+            reasoning: reasoning.unwrap_or(output),
+            cache_read: cache_read.unwrap_or(input),
+            cache_write: cache_write.unwrap_or(input),
+            cache_write_1h,
+        }
+    }
+}
+
+/// Keeps the `tiered_pricing` elements that price by prompt length. Other
+/// entries reuse the key for other shapes (`max_results_range`), and none of
+/// them may fail the whole table.
+fn deserialize_price_tiers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<PriceTier>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let serde_json::Value::Array(elements) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let mut tiers: Vec<PriceTier> = elements
+        .into_iter()
+        .filter_map(|element| serde_json::from_value(element).ok())
+        .collect();
+    tiers.sort_by(|a, b| a.range[0].total_cmp(&b.range[0]));
+    Ok((!tiers.is_empty()).then_some(tiers))
 }
 
 /// Keeps only the numeric members of a LiteLLM map. `provider_specific_entry`
@@ -157,6 +356,9 @@ where
 pub struct PricingCache {
     /// Unix timestamp when the cache was fetched
     pub fetched_at: i64,
+    /// `PRICING_CACHE_VERSION` of the build that wrote the cache
+    #[serde(default)]
+    pub version: u32,
     /// Model pricing data
     pub models: HashMap<String, ModelPricing>,
 }
@@ -168,81 +370,118 @@ impl PricingCache {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        now - self.fetched_at > CACHE_TTL_SECS
+        self.version != PRICING_CACHE_VERSION || now - self.fetched_at > CACHE_TTL_SECS
     }
 }
 
-/// Resolve the single active tiered breakpoint for a token kind. A model
-/// declares at most one above-tier; pick the present one (128k→200k→256k→272k).
-/// Returns `(threshold_tokens, above_rate)`.
-fn tier(
-    above_128k: Option<f64>,
-    above_200k: Option<f64>,
-    above_256k: Option<f64>,
-    above_272k: Option<f64>,
-) -> Option<(u64, f64)> {
-    if let Some(r) = above_128k {
-        Some((128_000, r))
-    } else if let Some(r) = above_200k {
-        Some((200_000, r))
-    } else if let Some(r) = above_256k {
-        Some((256_000, r))
-    } else {
-        above_272k.map(|r| (272_000, r))
-    }
+/// Vendors listed only under their own prefix, with the family that is theirs:
+/// Alibaba, for one, also resells other vendors' models under `dashscope/`.
+const VENDOR_PREFIXES: [(&str, &str); 6] = [
+    ("gemini/", ""),
+    ("xai/", "grok"),
+    ("dashscope/", "qwen"),
+    ("zai/", "glm"),
+    ("moonshot/", "kimi"),
+    ("minimax/", "minimax"),
+];
+
+/// LiteLLM lacks many variants of these vendors' models (`glm-5.3-flashx`), and
+/// a variant often costs more than the base model, so only full names match.
+const FULL_NAME_VENDORS: [&str; 3] = ["zai/", "moonshot/", "minimax/"];
+
+/// Model name behind a table key, or `None` for a third-party listing.
+pub fn first_party_name(key: &str) -> Option<&str> {
+    let name = VENDOR_PREFIXES
+        .iter()
+        .find_map(|(prefix, family)| {
+            key.strip_prefix(prefix).filter(|name| {
+                name.get(..family.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(family))
+            })
+        })
+        .unwrap_or(key);
+    (!name.contains('/')).then_some(name)
 }
 
-/// Calculate cost with tiered pricing: base rate up to the breakpoint, tiered
-/// rate above. `tier` is `(threshold_tokens, above_rate)` when the model is tiered.
-fn tiered_cost(tokens: u64, base_price: f64, tier: Option<(u64, f64)>) -> f64 {
-    match tier {
-        Some((threshold, above_rate)) if tokens > threshold => {
-            let below = threshold as f64 * base_price;
-            let above = (tokens - threshold) as f64 * above_rate;
-            below + above
+/// LiteLLM deletes retired models, which would reprice their old usage at $0.
+/// Fills them back in from `previous`. An entry still listed only regains its
+/// `fast` multiplier: other removed rates can be real price cuts.
+pub fn restore_retired(
+    models: &mut HashMap<String, ModelPricing>,
+    previous: HashMap<String, ModelPricing>,
+) {
+    let is_rate = |rate: Option<f64>| rate.is_some_and(|r| r > 0.0);
+    for (key, old) in previous {
+        if let Some(current) = models.get_mut(&key) {
+            if let Some(&fast) = old
+                .provider_specific_entry
+                .iter()
+                .find_map(|m| m.get("fast"))
+            {
+                current
+                    .provider_specific_entry
+                    .get_or_insert_with(HashMap::new)
+                    .entry("fast".to_string())
+                    .or_insert(fast);
+            }
+        } else if first_party_name(&key).is_some()
+            && (old.tiered_pricing.is_some()
+                || is_rate(old.input_cost_per_token) && is_rate(old.output_cost_per_token))
+        {
+            models.insert(key, old);
         }
-        _ => tokens as f64 * base_price,
     }
 }
 
-/// Rate multiplier for the speed the request ran at. Claude Code records
-/// `usage.speed`, and LiteLLM carries the matching multiplier under
-/// `provider_specific_entry.fast` (2.0 for claude-opus-5, matching its $10/$50
-/// fast pricing against a $5/$25 base). Codex records no multiplier, so it falls
-/// back to the normalized model table below. Unknown rates bill at 1x.
-fn speed_multiplier(entry: &UsageEntry, rates: Option<&HashMap<String, f64>>) -> f64 {
-    if !entry.fast_speed {
+/// LiteLLM lists names such as `gpt-sol-latest` only as a pointer to the model
+/// they stand for. Gives them that model's prices.
+pub fn resolve_aliases(models: &mut HashMap<String, ModelPricing>) {
+    let resolved: Vec<_> = models
+        .iter()
+        .filter_map(|(name, row)| {
+            let target = models.get(row.alias_of.as_ref()?)?;
+            Some((name.clone(), target.clone()))
+        })
+        .collect();
+    models.extend(resolved);
+}
+
+/// Size of the single prompt behind an entry, which long-prompt rates are judged
+/// on. Copilot spreads session totals over messages and Grok records a whole
+/// turn, so theirs is unknown and reads as short.
+fn prompt_tokens(entry: &UsageEntry) -> u64 {
+    if matches!(entry.source.as_deref(), Some("copilot" | "grok")) {
+        return 0;
+    }
+    entry
+        .input_tokens
+        .saturating_add(entry.cache_read_tokens)
+        .saturating_add(entry.cache_creation_tokens)
+}
+
+/// Rate multiplier for the speed the request ran at. Claude entries carry it in
+/// `provider_specific_entry.fast`; OpenAI ones publish a priority rate instead.
+/// Other providers' priority rates mean something else, and unknown rates bill
+/// at 1x.
+fn speed_multiplier(entry: &UsageEntry, litellm: Option<&ModelPricing>) -> f64 {
+    let Some(pricing) = litellm.filter(|_| entry.fast_speed) else {
         return 1.0;
+    };
+    if let Some(rate) = pricing
+        .provider_specific_entry
+        .as_ref()
+        .and_then(|m| m.get("fast"))
+    {
+        return *rate;
     }
-    if let Some(rate) = rates.and_then(|m| m.get("fast")).copied() {
-        return rate;
+    let openai = entry.provider.as_deref().is_none_or(|p| p == "openai");
+    match (
+        pricing.input_cost_per_token_priority,
+        pricing.input_cost_per_token,
+    ) {
+        (Some(priority), Some(standard)) if openai && standard > 0.0 => priority / standard,
+        _ => 1.0,
     }
-    // Codex API-equivalent estimates, matching ccusage's exact model table:
-    // https://github.com/ccusage/ccusage/blob/main/rust/crates/ccusage-core/src/fast-multiplier-overrides.json
-    // GPT-5.6 and Astra API Fast pricing is 2x, not the 2.5x ChatGPT credit rate:
-    // https://developers.openai.com/api/docs/pricing
-    // Do not infer rates for unknown models or custom providers.
-    let codex = entry
-        .source
-        .as_deref()
-        .is_some_and(|source| source == "codex" || source.starts_with("codex@"));
-    if codex && entry.provider.as_deref().is_none_or(|p| p == "openai") {
-        // Keyed on the normalized name so the table survives the drift
-        // get_pricing already absorbs: dotted ids, date suffixes, and casing.
-        let model = entry
-            .model
-            .as_deref()
-            .map(|m| super::normalize_model_name(m).to_lowercase());
-        match model.as_deref() {
-            Some("gpt-5-5") => return 2.5,
-            Some(
-                "gpt-5-3-codex" | "gpt-5-4" | "gpt-5-6" | "gpt-5-6-sol" | "gpt-5-6-terra"
-                | "gpt-5-6-luna" | "gpt-6-astra",
-            ) => return 2.0,
-            _ => {}
-        }
-    }
-    1.0
 }
 
 /// Custom pricing configuration from ~/.toktrack/pricing.toml
@@ -319,26 +558,7 @@ impl PricingService {
     /// Falls back to the vendored snapshot when the cache is unreadable and the
     /// network is unavailable, so it returns None only if the home dir can't be found.
     pub fn from_cache_only() -> Option<Self> {
-        let cache_path = Self::default_cache_path().ok()?;
-        let custom = Self::load_custom_pricing();
-
-        let cache = match Self::load_cache(&cache_path) {
-            Ok(cache) if !cache.is_expired() => cache,
-            stale => match Self::fetch_pricing() {
-                Ok(fresh) => {
-                    let _ = Self::save_cache(&cache_path, &fresh);
-                    fresh
-                }
-                Err(_) => stale.unwrap_or_else(|_| {
-                    eprintln!(
-                        "[toktrack] Warning: pricing cache unreadable and fetch failed; \
-                         using bundled offline snapshot (costs may be stale)"
-                    );
-                    Self::snapshot_cache()
-                }),
-            },
-        };
-        Some(Self::from_parts(cache, cache_path, custom))
+        Self::with_cache_path(Self::default_cache_path().ok()?).ok()
     }
 
     /// Cache-only constructor with custom path (for testing)
@@ -397,33 +617,22 @@ impl PricingService {
         Some(ModelPricing {
             input_cost_per_token: to_per_token(custom_model.input),
             output_cost_per_token: to_per_token(custom_model.output),
-            cache_creation_input_token_cost: to_per_token(custom_model.cache_creation),
-            cache_read_input_token_cost: to_per_token(custom_model.cache_read),
+            // A cache rate the user left out is free, unlike an unpublished one.
+            cache_creation_input_token_cost: to_per_token(
+                custom_model.cache_creation.or(Some(0.0)),
+            ),
+            cache_read_input_token_cost: to_per_token(custom_model.cache_read.or(Some(0.0))),
             cache_creation_5m_token_cost: to_per_token(custom_model.cache_creation_5m),
             cache_creation_1h_token_cost: to_per_token(custom_model.cache_creation_1h),
-            // Custom pricing keeps the 200k breakpoint; other tiers stay None.
-            input_cost_per_token_above_128k_tokens: None,
             input_cost_per_token_above_200k_tokens: to_per_token(custom_model.input_above_200k),
-            input_cost_per_token_above_256k_tokens: None,
-            input_cost_per_token_above_272k_tokens: None,
-            output_cost_per_token_above_128k_tokens: None,
             output_cost_per_token_above_200k_tokens: to_per_token(custom_model.output_above_200k),
-            output_cost_per_token_above_256k_tokens: None,
-            output_cost_per_token_above_272k_tokens: None,
             cache_read_input_token_cost_above_200k_tokens: to_per_token(
                 custom_model.cache_read_above_200k,
             ),
-            cache_read_input_token_cost_above_272k_tokens: None,
             cache_creation_input_token_cost_above_200k_tokens: to_per_token(
                 custom_model.cache_creation_above_200k,
             ),
-            // Custom pricing expresses the 1h rate through `cache_creation_1h`,
-            // so the LiteLLM-shaped `_above_1hr` keys stay unset.
-            cache_creation_input_token_cost_above_1hr: None,
-            cache_creation_input_token_cost_above_1hr_above_200k_tokens: None,
-            provider_specific_entry: None,
-            search_context_cost_per_query: None,
-            output_cost_per_reasoning_token: None,
+            ..Default::default()
         })
     }
 
@@ -437,38 +646,53 @@ impl PricingService {
             });
         PricingCache {
             fetched_at: 0,
+            version: PRICING_CACHE_VERSION,
             models,
         }
     }
 
     /// Load cache from disk or fetch fresh data
     fn load_or_fetch_cache(cache_path: &PathBuf) -> Result<PricingCache> {
-        if let Ok(cache) = Self::load_cache(cache_path) {
-            if !cache.is_expired() {
-                return Ok(cache);
-            }
-            if let Ok(fresh_cache) = Self::fetch_pricing() {
-                let _ = Self::save_cache(cache_path, &fresh_cache);
-                return Ok(fresh_cache);
-            }
-            return Ok(cache);
-        }
-
-        // No cache exists: fetch, else fall back to the vendored snapshot so we
-        // never report $0 pricing offline.
+        let stale = match Self::load_cache(cache_path) {
+            Ok(cache) if !cache.is_expired() => return Ok(cache),
+            loaded => loaded.ok(),
+        };
         match Self::fetch_pricing() {
-            Ok(cache) => {
-                let _ = Self::save_cache(cache_path, &cache);
-                Ok(cache)
+            Ok(fresh) => {
+                let _ = Self::save_cache(cache_path, &fresh);
+                Ok(fresh)
             }
-            Err(_) => {
+            Err(_) => Ok(Self::offline_cache(stale)),
+        }
+    }
+
+    /// Table to price with when the fetch failed. Its costs are cached per day, so
+    /// another version's table only adds models the snapshot does not have.
+    fn offline_cache(stale: Option<PricingCache>) -> PricingCache {
+        match stale {
+            Some(mut cache) if cache.version == PRICING_CACHE_VERSION => {
+                Self::restore_from_snapshot(&mut cache.models);
+                cache
+            }
+            Some(other) => {
+                let mut cache = Self::snapshot_cache();
+                for (key, pricing) in other.models {
+                    cache.models.entry(key).or_insert(pricing);
+                }
+                cache
+            }
+            None => {
                 eprintln!(
-                    "[toktrack] Warning: no cached pricing and fetch failed; \
+                    "[toktrack] Warning: no usable cached pricing and fetch failed; \
                      using bundled offline snapshot (costs may be stale)"
                 );
-                Ok(Self::snapshot_cache())
+                Self::snapshot_cache()
             }
         }
+    }
+
+    fn restore_from_snapshot(models: &mut HashMap<String, ModelPricing>) {
+        restore_retired(models, Self::snapshot_cache().models);
     }
 
     /// Load cache from disk
@@ -502,16 +726,27 @@ impl PricingService {
             .send()
             .map_err(|e| format!("HTTP request failed: {}", e))?;
 
-        let models: HashMap<String, ModelPricing> = response
+        let models = response
             .json()
             .map_err(|e| format!("JSON parse error: {}", e))?;
+        Ok(Self::downloaded_cache(models))
+    }
+
+    /// Completes a table as LiteLLM publishes it.
+    fn downloaded_cache(mut models: HashMap<String, ModelPricing>) -> PricingCache {
+        Self::restore_from_snapshot(&mut models);
+        resolve_aliases(&mut models);
 
         let fetched_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        Ok(PricingCache { fetched_at, models })
+        PricingCache {
+            fetched_at,
+            version: PRICING_CACHE_VERSION,
+            models,
+        }
     }
 
     /// Get cost, using pre-calculated cost_usd if available (auto mode)
@@ -539,36 +774,17 @@ impl PricingService {
             (None, None) => return 0.0,
         };
 
-        let input = tiered_cost(
-            entry.input_tokens,
-            pricing.input_cost_per_token.unwrap_or(0.0),
-            tier(
-                pricing.input_cost_per_token_above_128k_tokens,
-                pricing.input_cost_per_token_above_200k_tokens,
-                pricing.input_cost_per_token_above_256k_tokens,
-                pricing.input_cost_per_token_above_272k_tokens,
-            ),
-        );
-        let output = tiered_cost(
-            entry.output_tokens,
-            pricing.output_cost_per_token.unwrap_or(0.0),
-            tier(
-                pricing.output_cost_per_token_above_128k_tokens,
-                pricing.output_cost_per_token_above_200k_tokens,
-                pricing.output_cost_per_token_above_256k_tokens,
-                pricing.output_cost_per_token_above_272k_tokens,
-            ),
-        );
-        let cache_read = tiered_cost(
-            entry.cache_read_tokens,
-            pricing.cache_read_input_token_cost.unwrap_or(0.0),
-            tier(
-                None,
-                pricing.cache_read_input_token_cost_above_200k_tokens,
-                None,
-                pricing.cache_read_input_token_cost_above_272k_tokens,
-            ),
-        );
+        let rates = pricing.rates(prompt_tokens(entry));
+        let input = entry.input_tokens as f64 * rates.input;
+        // A thinking price above the output price covers the whole reply: Alibaba
+        // lists it as "chain-of-thought + response".
+        let output_rate = if entry.reasoning_tokens > 0 {
+            rates.output.max(rates.reasoning)
+        } else {
+            rates.output
+        };
+        let output = entry.output_tokens as f64 * output_rate;
+        let cache_read = entry.cache_read_tokens as f64 * rates.cache_read;
 
         // Cache creation: use TTL-aware pricing only when the entry carries a TTL
         // breakdown. Two shapes provide it — the user's own `cache_creation_5m`/
@@ -576,82 +792,37 @@ impl PricingService {
         // user's override wins.
         let has_custom_ttl_pricing = pricing.cache_creation_5m_token_cost.is_some()
             || pricing.cache_creation_1h_token_cost.is_some();
-        let has_litellm_ttl_pricing = pricing.cache_creation_input_token_cost_above_1hr.is_some();
         let has_ttl_tokens =
             entry.cache_creation_5m_tokens > 0 || entry.cache_creation_1h_tokens > 0;
-
-        let base_cache_creation_rate = pricing.cache_creation_input_token_cost.unwrap_or(0.0);
-
-        let cache_creation = if has_custom_ttl_pricing && has_ttl_tokens {
-            let cost_5m = entry.cache_creation_5m_tokens as f64
-                * pricing
-                    .cache_creation_5m_token_cost
-                    .unwrap_or(base_cache_creation_rate);
-            let cost_1h = entry.cache_creation_1h_tokens as f64
-                * pricing
-                    .cache_creation_1h_token_cost
-                    .unwrap_or(base_cache_creation_rate);
-            cost_5m + cost_1h
-        } else if has_litellm_ttl_pricing && has_ttl_tokens {
-            let cost_5m = tiered_cost(
-                entry.cache_creation_5m_tokens,
-                base_cache_creation_rate,
-                tier(
-                    None,
-                    pricing.cache_creation_input_token_cost_above_200k_tokens,
-                    None,
-                    None,
-                ),
-            );
-            let cost_1h = tiered_cost(
-                entry.cache_creation_1h_tokens,
-                pricing
-                    .cache_creation_input_token_cost_above_1hr
-                    .unwrap_or(base_cache_creation_rate),
-                tier(
-                    None,
-                    pricing.cache_creation_input_token_cost_above_1hr_above_200k_tokens,
-                    None,
-                    None,
-                ),
-            );
-            cost_5m + cost_1h
-        } else {
-            tiered_cost(
-                entry.cache_creation_tokens,
-                pricing.cache_creation_input_token_cost.unwrap_or(0.0),
-                tier(
-                    None,
-                    pricing.cache_creation_input_token_cost_above_200k_tokens,
-                    None,
-                    None,
-                ),
-            )
+        let split = |rate_5m: f64, rate_1h: f64| {
+            entry.cache_creation_5m_tokens as f64 * rate_5m
+                + entry.cache_creation_1h_tokens as f64 * rate_1h
         };
 
-        // Reasoning/thinking tokens: billed at the reasoning rate when the model
-        // declares one, otherwise at the output rate (Claude folds thinking into
-        // output and reports reasoning_tokens=0, so it is unaffected). Flat — LiteLLM
-        // has no reasoning `_above_200k` tier.
-        let reasoning_rate = pricing
-            .output_cost_per_reasoning_token
-            .or(pricing.output_cost_per_token)
-            .unwrap_or(0.0);
-        let reasoning = entry.reasoning_tokens as f64 * reasoning_rate;
+        let cache_creation = match rates.cache_write_1h {
+            _ if has_custom_ttl_pricing && has_ttl_tokens => split(
+                pricing
+                    .cache_creation_5m_token_cost
+                    .unwrap_or(rates.cache_write),
+                pricing
+                    .cache_creation_1h_token_cost
+                    .unwrap_or(rates.cache_write),
+            ),
+            Some(rate_1h) if has_ttl_tokens => split(rates.cache_write, rate_1h),
+            _ => entry.cache_creation_tokens as f64 * rates.cache_write,
+        };
+
+        // Claude folds thinking into output and reports reasoning_tokens=0.
+        let reasoning = entry.reasoning_tokens as f64 * rates.reasoning;
 
         let web_search_cost = self.get_web_search_cost(entry, pricing);
         let web_fetch_cost = self.get_web_fetch_cost(entry);
 
         // Fast mode multiplies the token rates; per-request tool charges are flat.
-        // Custom pricing replaces the rate table wholesale but has no way to
-        // express a speed multiplier, so fall back to LiteLLM's for it — otherwise
-        // overriding a base rate would silently drop fast-mode billing.
-        let speed_rates = pricing
-            .provider_specific_entry
-            .as_ref()
-            .or_else(|| litellm.and_then(|l| l.provider_specific_entry.as_ref()));
+        // Custom pricing has no way to express a multiplier, so it comes from
+        // LiteLLM either way: overriding a base rate must not drop fast billing.
         let token_cost = (input + output + cache_read + cache_creation + reasoning)
-            * speed_multiplier(entry, speed_rates);
+            * speed_multiplier(entry, litellm);
 
         token_cost + web_search_cost + web_fetch_cost
     }
@@ -722,22 +893,26 @@ impl PricingService {
         // There a following digit rejects the match: `fable-5-20260101` is not `fable-5-2`.
         let written = model.to_lowercase();
         // Ranked by (matched name length, shorter raw key) so the longest match
-        // wins and, on a tie, the unprefixed key beats its `gemini/` twin.
+        // wins and, on a tie, the unprefixed key beats its prefixed twin.
         let mut best: Option<((usize, std::cmp::Reverse<usize>), &String)> = None;
-        for key in self.cache.models.keys() {
+        for (key, pricing) in &self.cache.models {
             let key_lower = key.to_lowercase();
-            // Skip provider-prefixed keys (azure/, openrouter/, etc.), except
-            // Google's first-party `gemini/` keys: LiteLLM lists newer Gemini
-            // models (e.g. `gemini/gemini-4-neon`) only under that prefix.
-            let name = key_lower.strip_prefix("gemini/").unwrap_or(&key_lower);
-            if name.contains('/') {
+            // Third-party listings (azure/, openrouter/, etc.) are skipped.
+            let Some(name) = first_party_name(&key_lower) else {
                 continue;
-            }
+            };
             let rank = (name.len(), std::cmp::Reverse(key.len()));
-            let found = lower.contains(name)
-                || written.match_indices(name).any(|(at, _)| {
-                    !written[at + name.len()..].starts_with(|c: char| c.is_ascii_digit())
-                });
+            let found = if FULL_NAME_VENDORS.iter().any(|v| key_lower.starts_with(v)) {
+                // These vendors discount cached input. Where LiteLLM lacks that price,
+                // agent usage would come out several times too high.
+                pricing.cache_read_input_token_cost.is_some()
+                    && lower.rsplit('/').next() == Some(&super::normalize_model_name(name))
+            } else {
+                lower.contains(name)
+                    || written.match_indices(name).any(|(at, _)| {
+                        !written[at + name.len()..].starts_with(|c: char| c.is_ascii_digit())
+                    })
+            };
             if !name.is_empty() && found && best.is_none_or(|(r, _)| rank > r) {
                 best = Some((rank, key));
             }
@@ -819,6 +994,7 @@ mod tests {
             .as_secs() as i64;
         let cache = PricingCache {
             fetched_at: now,
+            version: PRICING_CACHE_VERSION,
             models,
         };
         let content = serde_json::to_string_pretty(&cache).unwrap();
@@ -936,6 +1112,7 @@ mod tests {
 
         let cache = PricingCache {
             fetched_at: now,
+            version: PRICING_CACHE_VERSION,
             models,
         };
 
@@ -1137,6 +1314,7 @@ mod tests {
 
         let cache = PricingCache {
             fetched_at: now,
+            version: PRICING_CACHE_VERSION,
             models,
         };
 
@@ -1189,6 +1367,7 @@ mod tests {
                     key.to_string(),
                     ModelPricing {
                         input_cost_per_token: Some(*rate),
+                        cache_read_input_token_cost: Some(rate / 10.0),
                         ..Default::default()
                     },
                 )
@@ -1197,6 +1376,7 @@ mod tests {
         PricingService::from_parts(
             PricingCache {
                 fetched_at: 0,
+                version: PRICING_CACHE_VERSION,
                 models,
             },
             PathBuf::from("/dev/null"),
@@ -1254,6 +1434,7 @@ mod tests {
 
         let cache = PricingCache {
             fetched_at: old_timestamp,
+            version: PRICING_CACHE_VERSION,
             models: HashMap::new(),
         };
 
@@ -1270,6 +1451,7 @@ mod tests {
 
         let cache = PricingCache {
             fetched_at: recent_timestamp,
+            version: PRICING_CACHE_VERSION,
             models: HashMap::new(),
         };
 
@@ -1293,6 +1475,7 @@ mod tests {
 
         let cache = PricingCache {
             fetched_at: 12345,
+            version: PRICING_CACHE_VERSION,
             models,
         };
 
@@ -1311,63 +1494,62 @@ mod tests {
         assert_eq!(service.model_count(), 5);
     }
 
-    /// Guards the reason `GrokParser` sets `cost_usd` itself instead of relying
-    /// on this table: LiteLLM ships Grok only under provider-prefixed keys, and
-    /// `get_pricing`'s substring fallback deliberately skips keys containing
-    /// `/`, so a bare `grok-4.6` resolves to nothing and would be priced at $0.
-    /// If LiteLLM ever adds a bare key, this fails and the parser could go back to
-    /// the pricing table — except for the per-call tier split, which it still cannot
-    /// reproduce.
     #[test]
-    fn test_bare_grok_id_is_unreachable_in_pricing_table() {
-        let cache = PricingService::snapshot_cache();
-        let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
+    fn test_bare_qwen_and_grok_ids_resolve_to_their_vendors_keys() {
+        let service =
+            service_with_input_rates(&[("dashscope/qwen3.7-max", 1.0), ("xai/grok-4.6", 2.0)]);
+        assert_eq!(input_rate(&service, "qwen3.7-max"), Some(1.0));
+        assert_eq!(input_rate(&service, "grok-4.6"), Some(2.0));
+    }
 
-        // The provider-prefixed key exists and prices.
-        assert!(
-            service.get_pricing("xai/grok-4.6").is_some(),
-            "snapshot should carry xai/grok-4.6"
-        );
-        // The id Grok actually reports does not resolve, in either spelling.
-        assert!(
-            service.get_pricing("grok-4.6").is_none(),
-            "bare grok-4.6 unexpectedly resolved - recheck whether GrokParser still needs to set cost_usd from ticks"
-        );
-        assert!(
-            service.get_pricing("grok-4-6").is_none(),
-            "normalized grok-4-6 unexpectedly resolved - recheck whether GrokParser still needs to set cost_usd from ticks"
-        );
+    #[test]
+    fn test_glm_kimi_and_minimax_ids_match_by_their_full_name() {
+        let service = service_with_input_rates(&[
+            ("zai/glm-5", 1.0),
+            ("zai/glm-5.3-flash", 2.0),
+            ("moonshot/kimi-k2.7-code", 3.0),
+            ("minimax/MiniMax-M2", 4.0),
+        ]);
+        for (model, rate) in [
+            ("glm-5", Some(1.0)),
+            ("GLM-5.3-Flash", Some(2.0)),
+            ("z-ai/glm-5.3-flash", Some(2.0)),
+            ("z-ai/glm-5.3-flash-20260901", Some(2.0)),
+            ("glm-5-3-flash", Some(2.0)),
+            ("kimi-k2.7-code", Some(3.0)),
+            ("MiniMax-M2", Some(4.0)),
+            // Variants with their own price, which LiteLLM does not list.
+            ("glm-5-turbo", None),
+            ("glm-5.3-flashx", None),
+            ("kimi-k2.7-code-highspeed", None),
+            ("MiniMax-M2.7", None),
+        ] {
+            assert_eq!(input_rate(&service, model), rate, "{model}");
+        }
+    }
 
-        // ...which is why the table path would report $0.00 for a real entry.
-        let entry = UsageEntry {
-            timestamp: Utc::now(),
-            model: Some("grok-4.6".to_string()),
-            input_tokens: 21214,
-            output_tokens: 1841,
-            cache_read_tokens: 205824,
-            cache_creation_tokens: 0,
-            reasoning_tokens: 612,
-            cache_creation_5m_tokens: 0,
-            cache_creation_1h_tokens: 0,
-            web_search_requests: 0,
-            web_fetch_requests: 0,
-            reported_total_tokens: Some(229491),
-            cost_usd: None,
-            message_id: None,
-            request_id: None,
-            source: Some("grok".into()),
-            provider: Some("xai".into()),
-            project: None,
-            fast_speed: false,
-        };
-        assert_eq!(service.calculate_cost(&entry), 0.0);
+    #[test]
+    fn test_glm_kimi_and_minimax_rows_without_a_cache_read_price_are_not_used() {
+        for (cache_read, expected) in [(Some(0.03), Some(0.2)), (None, None)] {
+            let row = ModelPricing {
+                input_cost_per_token: Some(0.2),
+                cache_read_input_token_cost: cache_read,
+                ..Default::default()
+            };
+            let cache = PricingCache {
+                fetched_at: 0,
+                version: PRICING_CACHE_VERSION,
+                models: HashMap::from([("zai/glm-4.5-air".to_string(), row)]),
+            };
+            let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
+            assert_eq!(input_rate(&service, "glm-4.5-air"), expected);
+        }
+    }
 
-        // The parser-supplied figure is used instead, and is the exact amount.
-        let priced = UsageEntry {
-            cost_usd: Some(0.160058),
-            ..entry
-        };
-        assert!((service.get_or_calculate_cost(&priced) - 0.160058).abs() < 1e-9);
+    #[test]
+    fn test_resold_models_under_dashscope_are_not_first_party() {
+        let service = service_with_input_rates(&[("dashscope/glm-5.2", 1.0)]);
+        assert_eq!(input_rate(&service, "glm-5.2"), None);
     }
 
     #[test]
@@ -1417,6 +1599,7 @@ mod tests {
         models.insert("test-model".to_string(), ModelPricing::default());
         let cache = PricingCache {
             fetched_at: 0,
+            version: PRICING_CACHE_VERSION,
             models,
         };
         let content = serde_json::to_string_pretty(&cache).unwrap();
@@ -1439,111 +1622,18 @@ mod tests {
     }
 
     #[test]
-    fn test_tiered_cost_below_threshold() {
-        // 100k tokens at $15/1M → all at base rate
-        let cost = tiered_cost(100_000, 0.000015, Some((200_000, 0.00003)));
-        let expected = 100_000.0 * 0.000015;
-        assert!(
-            (cost - expected).abs() < 1e-10,
-            "Expected {}, got {}",
-            expected,
-            cost
-        );
-    }
-
-    #[test]
-    fn test_tiered_cost_at_threshold() {
-        // Exactly 200k tokens → all at base rate (threshold is inclusive)
-        let cost = tiered_cost(200_000, 0.000015, Some((200_000, 0.00003)));
-        let expected = 200_000.0 * 0.000015;
-        assert!(
-            (cost - expected).abs() < 1e-10,
-            "Expected {}, got {}",
-            expected,
-            cost
-        );
-    }
-
-    #[test]
-    fn test_tiered_cost_above_threshold() {
-        // 300k tokens: 200k at base ($15/1M), 100k at tiered ($30/1M)
-        let cost = tiered_cost(300_000, 0.000015, Some((200_000, 0.00003)));
-        let expected = 200_000.0 * 0.000015 + 100_000.0 * 0.00003;
-        assert!(
-            (cost - expected).abs() < 1e-10,
-            "Expected {}, got {}",
-            expected,
-            cost
-        );
-    }
-
-    #[test]
-    fn test_tiered_cost_just_above_threshold() {
-        // 200,001 tokens: 200k at base, 1 token at tiered
-        let cost = tiered_cost(200_001, 0.000015, Some((200_000, 0.00003)));
-        let expected = 200_000.0 * 0.000015 + 1.0 * 0.00003;
-        assert!(
-            (cost - expected).abs() < 1e-10,
-            "Expected {}, got {}",
-            expected,
-            cost
-        );
-    }
-
-    #[test]
-    fn test_tiered_cost_none_tiered_price_uses_base() {
-        // No tiered price → all tokens at base rate even above threshold
-        let cost = tiered_cost(300_000, 0.000015, None);
-        let expected = 300_000.0 * 0.000015;
-        assert!(
-            (cost - expected).abs() < 1e-10,
-            "Expected {}, got {}",
-            expected,
-            cost
-        );
-    }
-
-    #[test]
-    fn test_tiered_cost_zero_tokens() {
-        let cost = tiered_cost(0, 0.000015, Some((200_000, 0.00003)));
-        assert!((cost - 0.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_tier_resolver_precedence() {
-        assert_eq!(
-            tier(Some(0.1), Some(0.2), Some(0.3), Some(0.4)),
-            Some((128_000, 0.1))
-        );
-        assert_eq!(tier(None, None, None, Some(0.4)), Some((272_000, 0.4)));
-        assert_eq!(tier(None, Some(0.2), None, None), Some((200_000, 0.2)));
-        assert_eq!(tier(None, None, None, None), None);
-    }
-
-    #[test]
-    fn test_tiered_cost_128k_breakpoint() {
-        // 200k tokens at base $15/1M up to 128k, then $30/1M above
-        let cost = tiered_cost(200_000, 0.000015, Some((128_000, 0.00003)));
-        let expected = 128_000.0 * 0.000015 + 72_000.0 * 0.00003;
-        assert!(
-            (cost - expected).abs() < 1e-12,
-            "expected {}, got {}",
-            expected,
-            cost
-        );
-    }
-
-    #[test]
-    fn test_tiered_cost_272k_breakpoint() {
-        // 300k tokens: 272k at base, 28k above
-        let cost = tiered_cost(300_000, 0.000015, Some((272_000, 0.00003)));
-        let expected = 272_000.0 * 0.000015 + 28_000.0 * 0.00003;
-        assert!(
-            (cost - expected).abs() < 1e-12,
-            "expected {}, got {}",
-            expected,
-            cost
-        );
+    fn test_long_prompt_rates_around_the_200k_breakpoint() {
+        let (service, _temp) = create_test_service();
+        for (tokens, rate) in [
+            (0, 0.000015),
+            (100_000, 0.000015),
+            (200_000, 0.000015),
+            (200_001, 0.00003),
+            (300_000, 0.00003),
+        ] {
+            let entry = make_entry(Some("claude-opus-4-6"), tokens, 0, 0, 0, None);
+            assert_cost(&service, &entry, tokens as f64 * rate);
+        }
     }
 
     #[test]
@@ -1562,8 +1652,8 @@ mod tests {
         let service = PricingService::from_cache_only_with_path(&cache_path).unwrap();
         let entry = make_entry(Some("gemini-3-pro"), 300_000, 0, 0, 0, None);
         let cost = service.calculate_cost(&entry);
-        // 272k * $2/1M + 28k * $4/1M
-        let expected = 272_000.0 * 0.000002 + 28_000.0 * 0.000004;
+        // All 300k at $4/1M
+        let expected = 300_000.0 * 0.000004;
         assert!(
             (cost - expected).abs() < 1e-12,
             "expected {}, got {}",
@@ -1606,14 +1696,11 @@ mod tests {
 
         let cost = service.calculate_cost(&entry);
 
-        // input: 200k * $15/1M + 100k * $30/1M = $3.00 + $3.00 = $6.00
-        let input = 200_000.0 * 0.000015 + 100_000.0 * 0.00003;
-        // output: 200k * $75/1M + 50k * $150/1M = $15.00 + $7.50 = $22.50
-        let output = 200_000.0 * 0.000075 + 50_000.0 * 0.00015;
-        // cache_read: 200k * $1.50/1M + 100k * $3/1M = $0.30 + $0.30 = $0.60
-        let cache_read = 200_000.0 * 0.0000015 + 100_000.0 * 0.000003;
-        // cache_creation: 200k * $18.75/1M + 300k * $37.50/1M = $3.75 + $11.25 = $15.00
-        let cache_creation = 200_000.0 * 0.00001875 + 300_000.0 * 0.0000375;
+        // The prompt is over 200k, so every token bills at the higher rates.
+        let input = 300_000.0 * 0.00003;
+        let output = 250_000.0 * 0.00015;
+        let cache_read = 300_000.0 * 0.000003;
+        let cache_creation = 500_000.0 * 0.0000375;
         let expected = input + output + cache_read + cache_creation;
 
         assert!(
@@ -1969,11 +2056,11 @@ output = 50.0
             .unwrap()
             .with_custom_pricing(Some(custom));
 
-        // 300k input: 200k at $3/1M + 100k at $6/1M = $0.60 + $0.60 = $1.20
+        // 300k input is over 200k, so all of it bills at $6/1M = $1.80
         let entry = make_entry(Some("custom-tiered-model"), 300_000, 0, 0, 0, None);
         let cost = service.calculate_cost(&entry);
 
-        let expected = 200_000.0 * 0.000003 + 100_000.0 * 0.000006;
+        let expected = 300_000.0 * 0.000006;
         assert!(
             (cost - expected).abs() < 1e-10,
             "Custom tiered pricing failed: expected {}, got {}",
@@ -2015,10 +2102,10 @@ output = 50.0
         let entry = make_entry(Some("tiered-all"), 300_000, 250_000, 300_000, 500_000, None);
         let cost = service.calculate_cost(&entry);
 
-        let input = 200_000.0 * 0.000015 + 100_000.0 * 0.00003;
-        let output = 200_000.0 * 0.000075 + 50_000.0 * 0.00015;
-        let cache_read = 200_000.0 * 0.0000015 + 100_000.0 * 0.000003;
-        let cache_creation = 200_000.0 * 0.00001875 + 300_000.0 * 0.0000375;
+        let input = 300_000.0 * 0.00003;
+        let output = 250_000.0 * 0.00015;
+        let cache_read = 300_000.0 * 0.000003;
+        let cache_creation = 500_000.0 * 0.0000375;
         let expected = input + output + cache_read + cache_creation;
 
         assert!(
@@ -2445,8 +2532,8 @@ web_search_per_request = 0.01
 
         let cost = service.calculate_cost(&entry);
 
-        // Split at the breakpoint: 200k at the 1h rate ($6/1M), 100k above it ($12/1M)
-        let expected = 200_000.0 * 0.000006 + 100_000.0 * 0.000012;
+        // The prompt is over 200k, so all 300k bill at $12/1M
+        let expected = 300_000.0 * 0.000012;
         assert!(
             (cost - expected).abs() < 1e-9,
             "1h cache above 200k must use the tiered rate: expected {}, got {}",
@@ -2548,6 +2635,7 @@ web_search_per_request = 0.01
                 input_cost_per_token: Some(10.0 / 1_000_000.0),
                 output_cost_per_token: Some(50.0 / 1_000_000.0),
                 cache_read_input_token_cost: Some(1.0 / 1_000_000.0),
+                input_cost_per_token_priority: Some(20.0 / 1_000_000.0),
                 ..Default::default()
             },
         );
@@ -2569,76 +2657,50 @@ web_search_per_request = 0.01
         assert!((service.calculate_cost(&entries[1]) - 0.00132).abs() < 1e-12);
     }
 
+    fn priority_pricing(input: f64, priority: f64) -> ModelPricing {
+        ModelPricing {
+            input_cost_per_token: Some(input),
+            input_cost_per_token_priority: Some(priority),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn test_codex_fast_provider_and_source_boundaries() {
+    fn test_fast_provider_boundaries() {
+        let pricing = priority_pricing(5e-06, 1.25e-05);
         let mut entry = make_entry(Some("gpt-5.5"), 100, 10, 0, 0, None);
-        entry.fast_speed = true;
         entry.source = Some("codex@remote".into());
+        assert_eq!(speed_multiplier(&entry, Some(&pricing)), 1.0);
+        entry.fast_speed = true;
         entry.provider = Some("openai".into());
-        assert_eq!(speed_multiplier(&entry, None), 2.5);
+        assert!((speed_multiplier(&entry, Some(&pricing)) - 2.5).abs() < 1e-12);
         entry.provider = Some("custom".into());
+        assert_eq!(speed_multiplier(&entry, Some(&pricing)), 1.0);
         assert_eq!(speed_multiplier(&entry, None), 1.0);
+        // An explicit `fast` multiplier wins over the priority ratio.
         entry.provider = None;
-        entry.source = Some("opencode".into());
-        assert_eq!(speed_multiplier(&entry, None), 1.0);
-        entry.source = Some("codex".into());
-        let rates = HashMap::from([("fast".into(), 3.0)]);
-        assert_eq!(speed_multiplier(&entry, Some(&rates)), 3.0);
-        entry.model = Some("gpt-5.6-unknown".into());
-        assert_eq!(speed_multiplier(&entry, None), 1.0);
-    }
-
-    #[test]
-    fn test_codex_fast_published_rates() {
-        for model in [
-            "gpt-5.3-codex",
-            "gpt-5.4",
-            "gpt-5.6",
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "gpt-6-astra",
-        ] {
-            let mut entry = make_entry(Some(model), 100, 10, 20, 0, None);
-            entry.source = Some("codex".into());
-            assert_eq!(speed_multiplier(&entry, None), 1.0);
-            entry.fast_speed = true;
-            assert_eq!(speed_multiplier(&entry, None), 2.0, "{model}");
-        }
-        let mut unknown = make_entry(Some("gpt-future"), 100, 10, 0, 0, None);
-        unknown.source = Some("codex".into());
-        unknown.fast_speed = true;
-        assert_eq!(speed_multiplier(&unknown, None), 1.0);
-    }
-
-    /// The fallback table is keyed on the normalized name, so the same model
-    /// still bills Fast when Codex spells it with hyphens, a date suffix, or
-    /// different casing — the drift `get_pricing` already absorbs for base rates.
-    #[test]
-    fn test_codex_fast_rates_survive_model_id_drift() {
-        for (model, expected) in [
-            ("gpt-5-6-sol", 2.0),
-            ("gpt-5.6-sol-20260720", 2.0),
-            ("GPT-5.6-Sol", 2.0),
-            ("gpt-5-5", 2.5),
-            ("gpt-5.5-20260101", 2.5),
-        ] {
-            let mut entry = make_entry(Some(model), 100, 10, 0, 0, None);
-            entry.source = Some("codex".into());
-            entry.fast_speed = true;
-            assert_eq!(speed_multiplier(&entry, None), expected, "{model}");
-        }
+        let pricing = ModelPricing {
+            provider_specific_entry: Some(HashMap::from([("fast".into(), 3.0)])),
+            ..pricing
+        };
+        assert_eq!(speed_multiplier(&entry, Some(&pricing)), 3.0);
     }
 
     /// Codex offers a `priority` tier for models that have no published Fast
     /// rate. Standard is the deliberate answer there, not a guessed multiplier.
     #[test]
-    fn test_codex_fast_untabled_models_stay_standard() {
-        for model in ["codex-auto-review", "gpt-reserve"] {
-            let mut entry = make_entry(Some(model), 100, 10, 0, 0, None);
-            entry.source = Some("codex".into());
-            entry.fast_speed = true;
-            assert_eq!(speed_multiplier(&entry, None), 1.0, "{model}");
+    fn test_fast_without_a_published_rate_stays_standard() {
+        let mut entry = make_entry(Some("gpt-reserve"), 100, 10, 0, 0, None);
+        entry.source = Some("codex".into());
+        entry.fast_speed = true;
+        for pricing in [
+            ModelPricing {
+                input_cost_per_token: Some(1e-06),
+                ..Default::default()
+            },
+            priority_pricing(0.0, 1e-06),
+        ] {
+            assert_eq!(speed_multiplier(&entry, Some(&pricing)), 1.0);
         }
     }
 
@@ -2738,5 +2800,736 @@ web_search_per_request = 0.01
             expected,
             cost
         );
+    }
+
+    fn priced(input: f64, output: f64) -> ModelPricing {
+        ModelPricing {
+            input_cost_per_token: Some(input),
+            output_cost_per_token: Some(output),
+            ..Default::default()
+        }
+    }
+
+    fn table(entries: &[(&str, ModelPricing)]) -> HashMap<String, ModelPricing> {
+        entries
+            .iter()
+            .map(|(key, pricing)| (key.to_string(), pricing.clone()))
+            .collect()
+    }
+
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[test]
+    fn test_vendored_snapshot_keeps_list_prices_of_retired_models() {
+        let models = PricingService::snapshot_cache().models;
+        for (key, input, output) in [
+            ("claude-opus-4-1-20250805", 15.0, 75.0),
+            ("claude-opus-4-20250514", 15.0, 75.0),
+            ("claude-sonnet-4-20250514", 3.0, 15.0),
+            ("claude-3-7-sonnet-20250219", 3.0, 15.0),
+            ("claude-3-5-haiku-latest", 0.8, 4.0),
+            ("gemini-3-pro-preview", 2.0, 12.0),
+            ("codex-mini-latest", 1.5, 6.0),
+            ("moonshot/kimi-k2-0905-preview", 0.6, 2.5),
+        ] {
+            let pricing = models.get(key).unwrap_or_else(|| panic!("{key} missing"));
+            let per_million = |rate: Option<f64>| rate.unwrap_or(0.0) * 1e6;
+            assert!(
+                (per_million(pricing.input_cost_per_token) - input).abs() < 1e-9,
+                "{key} input"
+            );
+            assert!(
+                (per_million(pricing.output_cost_per_token) - output).abs() < 1e-9,
+                "{key} output"
+            );
+        }
+    }
+
+    /// Anthropic bills a 1h cache write at twice the input price. LiteLLM had
+    /// another value, or none, for these models when it removed them.
+    #[test]
+    fn test_vendored_snapshot_prices_claude_1h_cache_writes_at_twice_the_input() {
+        let models = PricingService::snapshot_cache().models;
+        for key in [
+            "claude-3-5-haiku-20241022",
+            "claude-3-5-haiku-latest",
+            "claude-3-opus-latest",
+            "claude-4-opus-20250514",
+            "claude-4-sonnet-20250514",
+            "claude-sonnet-4-20250514",
+        ] {
+            let pricing = &models[key];
+            for (input, write_1h) in [
+                (
+                    pricing.input_cost_per_token,
+                    pricing.cache_creation_input_token_cost_above_1hr,
+                ),
+                (
+                    pricing.input_cost_per_token_above_200k_tokens,
+                    pricing.cache_creation_input_token_cost_above_1hr_above_200k_tokens,
+                ),
+            ] {
+                let (input, write_1h) = (input.unwrap_or(0.0), write_1h.unwrap_or(0.0));
+                assert!(
+                    (write_1h - 2.0 * input).abs() < 1e-12,
+                    "{key}: {write_1h} for an input price of {input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_vendored_snapshot_keeps_removed_fast_multipliers() {
+        let models = PricingService::snapshot_cache().models;
+        for (key, rate) in [
+            ("claude-opus-4-6", 6.0),
+            ("claude-opus-4-7", 6.0),
+            ("claude-opus-4-8", 2.0),
+        ] {
+            let fast = models[key]
+                .provider_specific_entry
+                .as_ref()
+                .and_then(|m| m.get("fast"));
+            assert_eq!(fast, Some(&rate), "{key}");
+        }
+    }
+
+    #[test]
+    fn test_first_party_name_strips_only_the_vendors_own_prefix() {
+        for (key, name) in [
+            ("claude-opus-5", Some("claude-opus-5")),
+            ("gemini/gemini-4-neon", Some("gemini-4-neon")),
+            ("gemini/gemma-3", Some("gemma-3")),
+            ("xai/grok-4.6", Some("grok-4.6")),
+            ("dashscope/qwen3.7-max", Some("qwen3.7-max")),
+            ("zai/glm-5.4", Some("glm-5.4")),
+            ("moonshot/kimi-k3", Some("kimi-k3")),
+            ("minimax/MiniMax-M3", Some("MiniMax-M3")),
+            ("minimax/speech-02-hd", None),
+            ("dashscope/glm-5.2", None),
+            ("dashscope/kimi-k2.7-code", None),
+            ("xai/other-model", None),
+            ("azure/gpt-5", None),
+            ("openrouter/google/gemini-4-neon", None),
+            ("gemini/vendor/model", None),
+        ] {
+            assert_eq!(first_party_name(key), name, "{key}");
+        }
+    }
+
+    #[test]
+    fn test_downloaded_table_is_completed() {
+        let downloaded: HashMap<String, ModelPricing> = serde_json::from_str(
+            r#"{
+                "gpt-current": { "input_cost_per_token": 1.0, "output_cost_per_token": 2.0 },
+                "gpt-latest": { "alias_of": "gpt-current" },
+                "xai/grok-current": { "input_cost_per_token": 3.0, "output_cost_per_token": 4.0 },
+                "xai/grok-latest": { "alias_of": "xai/grok-current" },
+                "claude-3-latest": { "alias_of": "claude-3-5-sonnet-20241022" },
+                "lost-latest": { "alias_of": "no-such-model" }
+            }"#,
+        )
+        .unwrap();
+
+        let cache = PricingService::downloaded_cache(downloaded);
+        assert!(!cache.is_expired());
+        let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
+
+        assert_eq!(input_rate(&service, "gpt-latest"), Some(1.0));
+        assert_eq!(input_rate(&service, "grok-latest"), Some(3.0));
+        // Retired models come from the vendored snapshot, also behind an alias.
+        assert_eq!(
+            input_rate(&service, "claude-3-5-sonnet-20241022"),
+            Some(3e-06)
+        );
+        assert_eq!(input_rate(&service, "claude-3-latest"), Some(3e-06));
+        assert_eq!(input_rate(&service, "lost-latest"), None);
+    }
+
+    #[test]
+    fn test_restore_retired_adds_missing_models_without_overwriting() {
+        let mut models = table(&[("claude-kept", priced(1.0, 2.0))]);
+        restore_retired(
+            &mut models,
+            table(&[
+                ("claude-kept", priced(9.0, 9.0)),
+                ("claude-retired", priced(3.0, 4.0)),
+                ("xai/grok-retired", priced(5.0, 6.0)),
+            ]),
+        );
+
+        assert_eq!(models.len(), 3);
+        assert_eq!(models["claude-kept"].input_cost_per_token, Some(1.0));
+        assert_eq!(models["claude-kept"].output_cost_per_token, Some(2.0));
+        assert_eq!(models["claude-retired"].input_cost_per_token, Some(3.0));
+        assert_eq!(models["xai/grok-retired"].output_cost_per_token, Some(6.0));
+    }
+
+    #[test]
+    fn test_restore_retired_skips_third_party_and_half_priced_keys() {
+        let mut models = HashMap::new();
+        restore_retired(
+            &mut models,
+            table(&[
+                ("azure/gpt-5", priced(1.0, 2.0)),
+                ("dashscope/glm-5.2", priced(1.0, 2.0)),
+                (
+                    "text-embedding",
+                    ModelPricing {
+                        input_cost_per_token: Some(1.0),
+                        ..Default::default()
+                    },
+                ),
+                ("free-output", priced(1.0, 0.0)),
+                ("free-input", priced(0.0, 1.0)),
+            ]),
+        );
+
+        assert!(models.is_empty(), "{:?}", models.keys());
+    }
+
+    #[test]
+    fn test_restore_retired_brings_back_models_priced_only_by_range() {
+        let ranged: ModelPricing = serde_json::from_str(
+            r#"{ "tiered_pricing": [
+                { "range": [0, 32000], "input_cost_per_token": 1.0, "output_cost_per_token": 2.0 }
+            ] }"#,
+        )
+        .unwrap();
+        let mut models = HashMap::new();
+        restore_retired(
+            &mut models,
+            table(&[
+                ("dashscope/qwen-ranged", ranged.clone()),
+                ("reseller/qwen-ranged", ranged),
+            ]),
+        );
+
+        assert!(models["dashscope/qwen-ranged"].tiered_pricing.is_some());
+        assert!(!models.contains_key("reseller/qwen-ranged"));
+    }
+
+    #[test]
+    fn test_restore_retired_brings_back_fast_but_not_removed_tiers() {
+        let current = ModelPricing {
+            provider_specific_entry: Some(HashMap::from([("us".to_string(), 1.1)])),
+            ..priced(1.0, 2.0)
+        };
+        let old = ModelPricing {
+            input_cost_per_token_above_200k_tokens: Some(7.0),
+            cache_read_input_token_cost: Some(8.0),
+            provider_specific_entry: Some(HashMap::from([
+                ("fast".to_string(), 6.0),
+                ("us".to_string(), 9.0),
+            ])),
+            ..priced(9.0, 9.0)
+        };
+        let mut models = table(&[("claude-a", current), ("claude-b", priced(1.0, 2.0))]);
+        restore_retired(
+            &mut models,
+            table(&[("claude-a", old.clone()), ("claude-b", old)]),
+        );
+
+        for key in ["claude-a", "claude-b"] {
+            assert_eq!(models[key].input_cost_per_token_above_200k_tokens, None);
+            assert_eq!(models[key].cache_read_input_token_cost, None);
+            assert_eq!(models[key].input_cost_per_token, Some(1.0));
+        }
+        assert_eq!(
+            models["claude-a"].provider_specific_entry,
+            Some(HashMap::from([
+                ("us".to_string(), 1.1),
+                ("fast".to_string(), 6.0)
+            ]))
+        );
+        assert_eq!(
+            models["claude-b"].provider_specific_entry,
+            Some(HashMap::from([("fast".to_string(), 6.0)]))
+        );
+    }
+
+    #[test]
+    fn test_restore_retired_keeps_the_current_fast_multiplier() {
+        let with_fast = |rate| ModelPricing {
+            provider_specific_entry: Some(HashMap::from([("fast".to_string(), rate)])),
+            ..priced(1.0, 2.0)
+        };
+        let mut models = table(&[("claude-a", with_fast(2.0))]);
+        restore_retired(&mut models, table(&[("claude-a", with_fast(6.0))]));
+
+        assert_eq!(
+            models["claude-a"].provider_specific_entry,
+            Some(HashMap::from([("fast".to_string(), 2.0)]))
+        );
+    }
+
+    #[test]
+    fn test_cache_written_by_another_version_is_expired() {
+        let unversioned: PricingCache =
+            serde_json::from_str(&format!(r#"{{"fetched_at":{},"models":{{}}}}"#, now_secs()))
+                .unwrap();
+        assert_eq!(unversioned.version, 0);
+        assert!(unversioned.is_expired());
+
+        let newer = PricingCache {
+            fetched_at: now_secs(),
+            version: PRICING_CACHE_VERSION + 1,
+            models: HashMap::new(),
+        };
+        assert!(newer.is_expired());
+    }
+
+    #[test]
+    fn test_offline_cache_completes_a_stale_table_with_retired_models() {
+        let stale = PricingCache {
+            fetched_at: 12345,
+            version: PRICING_CACHE_VERSION,
+            models: table(&[("claude-opus-5", priced(1.0, 2.0))]),
+        };
+
+        let cache = PricingService::offline_cache(Some(stale));
+
+        assert_eq!(cache.fetched_at, 12345);
+        assert!(cache.is_expired(), "a stale table must still be refetched");
+        assert_eq!(
+            cache.models["claude-opus-5"].input_cost_per_token,
+            Some(1.0)
+        );
+        assert!(cache.models.contains_key("claude-opus-4-1-20250805"));
+    }
+
+    #[test]
+    fn test_offline_cache_prefers_the_snapshot_over_another_versions_table() {
+        let stale = PricingCache {
+            fetched_at: 12345,
+            version: 0,
+            models: table(&[
+                ("claude-opus-5", priced(1.0, 2.0)),
+                ("claude-newer-than-snapshot", priced(3.0, 4.0)),
+            ]),
+        };
+        let snapshot = PricingService::snapshot_cache().models;
+
+        let cache = PricingService::offline_cache(Some(stale));
+
+        assert_eq!(
+            cache.models["claude-opus-5"].input_cost_per_token,
+            snapshot["claude-opus-5"].input_cost_per_token
+        );
+        assert_eq!(
+            cache.models["claude-newer-than-snapshot"].input_cost_per_token,
+            Some(3.0)
+        );
+        assert_eq!(cache.models.len(), snapshot.len() + 1);
+        assert!(cache.is_expired(), "the table must still be refetched");
+    }
+
+    #[test]
+    fn test_offline_cache_without_a_stale_table_is_the_snapshot() {
+        let cache = PricingService::offline_cache(None);
+
+        assert_eq!(cache.fetched_at, 0);
+        assert_eq!(
+            cache.models.len(),
+            PricingService::snapshot_cache().models.len()
+        );
+    }
+
+    fn service_from_json(models_json: &str) -> PricingService {
+        PricingService::from_parts(
+            PricingCache {
+                fetched_at: 0,
+                version: PRICING_CACHE_VERSION,
+                models: serde_json::from_str(models_json).unwrap(),
+            },
+            PathBuf::from("/dev/null"),
+            None,
+        )
+    }
+
+    fn assert_cost(service: &PricingService, entry: &UsageEntry, expected: f64) {
+        let cost = service.calculate_cost(entry);
+        assert!(
+            (cost - expected).abs() < 1e-10,
+            "expected {expected}, got {cost}"
+        );
+    }
+
+    const HAIKU_5_5: &str = r#"{
+        "claude-haiku-5-5": {
+            "input_cost_per_token": 1e-07,
+            "output_cost_per_token": 5e-07,
+            "cache_read_input_token_cost": 1e-08,
+            "cache_creation_input_token_cost": 1.25e-07,
+            "cache_creation_input_token_cost_above_1hr": 2e-07,
+            "input_cost_per_token_above_100k_tokens": 5e-07,
+            "output_cost_per_token_above_100k_tokens": 2.5e-06,
+            "cache_read_input_token_cost_above_100k_tokens": 5e-08,
+            "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
+            "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 1e-06
+        }
+    }"#;
+
+    const GPT_6_1_SOL: &str = r#"{
+        "gpt-6.1-sol": {
+            "input_cost_per_token": 2e-06,
+            "output_cost_per_token": 1e-05,
+            "cache_read_input_token_cost": 1e-07,
+            "cache_creation_input_token_cost": 2.5e-06,
+            "input_cost_per_token_above_272k_tokens": 4e-06,
+            "output_cost_per_token_above_272k_tokens": 1.5e-05,
+            "cache_read_input_token_cost_above_272k_tokens": 2e-07,
+            "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
+            "input_cost_per_token_priority": 4e-06
+        },
+        "gpt-5.5": {
+            "input_cost_per_token": 5e-06,
+            "output_cost_per_token": 3e-05,
+            "cache_read_input_token_cost": 5e-07,
+            "input_cost_per_token_priority": 1.25e-05
+        }
+    }"#;
+
+    const GEMINI_2_5_PRO: &str = r#"{
+        "gemini-2.5-pro": {
+            "input_cost_per_token": 1.25e-06,
+            "output_cost_per_token": 1e-05,
+            "cache_read_input_token_cost": 1.25e-07,
+            "input_cost_per_token_above_200k_tokens": 2.5e-06,
+            "output_cost_per_token_above_200k_tokens": 1.5e-05,
+            "cache_read_input_token_cost_above_200k_tokens": 2.5e-07
+        }
+    }"#;
+
+    const QWEN3_CODER_PLUS: &str = r#"{
+        "dashscope/qwen3-coder-plus": {
+            "tiered_pricing": [
+                {"range": [0, 32000.0], "input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_read_input_token_cost": 1e-07},
+                {"range": [32000.0, 128000.0], "input_cost_per_token": 1.8e-06, "output_cost_per_token": 9e-06, "cache_read_input_token_cost": 1.8e-07},
+                {"range": [128000.0, 256000.0], "input_cost_per_token": 3e-06, "output_cost_per_token": 1.5e-05, "cache_read_input_token_cost": 3e-07},
+                {"range": [256000.0, 1000000.0], "input_cost_per_token": 6e-06, "output_cost_per_token": 6e-05, "cache_read_input_token_cost": 6e-07}
+            ]
+        }
+    }"#;
+
+    #[test]
+    fn test_long_prompt_bills_every_token_at_the_higher_rates() {
+        let service = service_from_json(HAIKU_5_5);
+        let entry = make_entry(Some("claude-haiku-5-5"), 20_000, 1_000, 90_000, 0, None);
+        assert_cost(
+            &service,
+            &entry,
+            20_000.0 * 5e-07 + 90_000.0 * 5e-08 + 1_000.0 * 2.5e-06,
+        );
+    }
+
+    #[test]
+    fn test_prompt_of_exactly_the_breakpoint_keeps_base_rates() {
+        let service = service_from_json(HAIKU_5_5);
+        let entry = make_entry(Some("claude-haiku-5-5"), 10_000, 1_000, 90_000, 0, None);
+        assert_cost(
+            &service,
+            &entry,
+            10_000.0 * 1e-07 + 90_000.0 * 1e-08 + 1_000.0 * 5e-07,
+        );
+    }
+
+    #[test]
+    fn test_cache_writes_count_towards_the_prompt_length() {
+        let service = service_from_json(HAIKU_5_5);
+        let mut entry = make_entry(Some("claude-haiku-5-5"), 10_000, 0, 80_000, 10_001, None);
+        entry.cache_creation_1h_tokens = 10_001;
+        assert_cost(
+            &service,
+            &entry,
+            10_000.0 * 5e-07 + 80_000.0 * 5e-08 + 10_001.0 * 1e-06,
+        );
+    }
+
+    #[test]
+    fn test_gpt_long_rates_start_above_272k_including_cached_input() {
+        let service = service_from_json(GPT_6_1_SOL);
+        let short = make_entry(Some("gpt-6.1-sol"), 1_000, 1_000, 270_000, 1_000, None);
+        assert_cost(
+            &service,
+            &short,
+            1_000.0 * 2e-06 + 270_000.0 * 1e-07 + 1_000.0 * 2.5e-06 + 1_000.0 * 1e-05,
+        );
+        let long = make_entry(Some("gpt-6.1-sol"), 1_001, 1_000, 270_000, 1_000, None);
+        assert_cost(
+            &service,
+            &long,
+            1_001.0 * 4e-06 + 270_000.0 * 2e-07 + 1_000.0 * 5e-06 + 1_000.0 * 1.5e-05,
+        );
+    }
+
+    #[test]
+    fn test_cached_input_alone_crosses_the_breakpoint() {
+        let service = service_from_json(GEMINI_2_5_PRO);
+        let mut entry = make_entry(Some("gemini-2.5-pro"), 0, 1_000, 200_001, 0, None);
+        entry.reasoning_tokens = 100;
+        assert_cost(&service, &entry, 200_001.0 * 2.5e-07 + 1_100.0 * 1.5e-05);
+    }
+
+    /// Copilot spreads session totals over messages and Grok records a whole
+    /// turn, so neither sum is the size of one prompt.
+    #[test]
+    fn test_summed_usage_never_crosses_a_breakpoint() {
+        let service = service_from_json(GEMINI_2_5_PRO);
+        for source in ["copilot", "grok"] {
+            let mut entry = make_entry(Some("gemini-2.5-pro"), 300_000, 1_000, 300_000, 0, None);
+            entry.source = Some(source.into());
+            assert_cost(
+                &service,
+                &entry,
+                300_000.0 * 1.25e-06 + 300_000.0 * 1.25e-07 + 1_000.0 * 1e-05,
+            );
+        }
+    }
+
+    #[test]
+    fn test_breakpoints_apply_only_above_their_threshold() {
+        let service = service_from_json(
+            r#"{
+                "at-128k": { "input_cost_per_token": 1e-06, "input_cost_per_token_above_128k_tokens": 2e-06 },
+                "at-256k": { "input_cost_per_token": 1e-06, "input_cost_per_token_above_256k_tokens": 2e-06 },
+                "at-272k": { "input_cost_per_token": 1e-06, "input_cost_per_token_above_272k_tokens": 2e-06 },
+                "at-512k": { "input_cost_per_token": 1e-06, "input_cost_per_token_above_512k_tokens": 2e-06 }
+            }"#,
+        );
+        for (model, threshold) in [
+            ("at-128k", 128_000),
+            ("at-256k", 256_000),
+            ("at-272k", 272_000),
+            ("at-512k", 512_000),
+        ] {
+            let at = make_entry(Some(model), threshold, 0, 0, 0, None);
+            assert_cost(&service, &at, threshold as f64 * 1e-06);
+            let above = make_entry(Some(model), threshold + 1, 0, 0, 0, None);
+            assert_cost(&service, &above, (threshold + 1) as f64 * 2e-06);
+        }
+    }
+
+    #[test]
+    fn test_prompt_over_512k_raises_every_rate() {
+        let service = service_from_json(
+            r#"{
+                "minimax/MiniMax-M3": {
+                    "input_cost_per_token": 3e-07,
+                    "output_cost_per_token": 1.2e-06,
+                    "cache_read_input_token_cost": 6e-08,
+                    "input_cost_per_token_above_512k_tokens": 6e-07,
+                    "output_cost_per_token_above_512k_tokens": 2.4e-06,
+                    "cache_read_input_token_cost_above_512k_tokens": 1.2e-07
+                }
+            }"#,
+        );
+        let entry = make_entry(Some("MiniMax-M3"), 1_000, 2_000, 512_000, 0, None);
+        assert_cost(
+            &service,
+            &entry,
+            1_000.0 * 6e-07 + 512_000.0 * 1.2e-07 + 2_000.0 * 2.4e-06,
+        );
+    }
+
+    #[test]
+    fn test_highest_crossed_breakpoint_with_a_rate_wins() {
+        let service = service_from_json(
+            r#"{
+                "stepped": {
+                    "input_cost_per_token": 1e-06,
+                    "output_cost_per_token": 1e-05,
+                    "input_cost_per_token_above_128k_tokens": 2e-06,
+                    "input_cost_per_token_above_256k_tokens": 3e-06,
+                    "output_cost_per_token_above_128k_tokens": 2e-05
+                }
+            }"#,
+        );
+        let middle = make_entry(Some("stepped"), 200_000, 1_000, 0, 0, None);
+        assert_cost(&service, &middle, 200_000.0 * 2e-06 + 1_000.0 * 2e-05);
+        let top = make_entry(Some("stepped"), 300_000, 1_000, 0, 0, None);
+        assert_cost(&service, &top, 300_000.0 * 3e-06 + 1_000.0 * 2e-05);
+    }
+
+    #[test]
+    fn test_tiered_table_picks_one_tier_by_prompt_length() {
+        let service = service_from_json(QWEN3_CODER_PLUS);
+        let model = Some("dashscope/qwen3-coder-plus");
+        let first = make_entry(model, 2_000, 1_000, 30_000, 0, None);
+        assert_cost(
+            &service,
+            &first,
+            2_000.0 * 1e-06 + 30_000.0 * 1e-07 + 1_000.0 * 5e-06,
+        );
+        let second = make_entry(model, 2_001, 1_000, 30_000, 0, None);
+        assert_cost(
+            &service,
+            &second,
+            2_001.0 * 1.8e-06 + 30_000.0 * 1.8e-07 + 1_000.0 * 9e-06,
+        );
+    }
+
+    #[test]
+    fn test_tiered_table_keeps_the_last_tier_past_its_end() {
+        let service = service_from_json(QWEN3_CODER_PLUS);
+        let entry = make_entry(
+            Some("dashscope/qwen3-coder-plus"),
+            1_000_001,
+            1_000,
+            0,
+            100,
+            None,
+        );
+        // No cache-write rate in the tier: writes bill as input.
+        assert_cost(&service, &entry, 1_000_101.0 * 6e-06 + 1_000.0 * 6e-05);
+    }
+
+    #[test]
+    fn test_tier_reasoning_rate_prices_reasoning_tokens() {
+        let service = service_from_json(
+            r#"{ "thinker": { "tiered_pricing": [
+                {"range": [0, 1000], "input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06, "output_cost_per_reasoning_token": 3e-06}
+            ] } }"#,
+        );
+        let mut entry = make_entry(Some("thinker"), 0, 0, 0, 0, None);
+        entry.reasoning_tokens = 1_000;
+        assert_cost(&service, &entry, 1_000.0 * 3e-06);
+    }
+
+    #[test]
+    fn test_reply_with_thinking_is_billed_at_a_higher_thinking_price() {
+        let service = service_from_json(
+            r#"{
+                "dashscope/qwen-turbo": {
+                    "input_cost_per_token": 5e-08,
+                    "output_cost_per_token": 2e-07,
+                    "output_cost_per_reasoning_token": 5e-07
+                },
+                "sonar-deep-research": {
+                    "input_cost_per_token": 2e-06,
+                    "output_cost_per_token": 8e-06,
+                    "output_cost_per_reasoning_token": 3e-06
+                }
+            }"#,
+        );
+        let mut entry = make_entry(Some("qwen-turbo"), 0, 1_000, 0, 0, None);
+        assert_cost(&service, &entry, 1_000.0 * 2e-07);
+        entry.reasoning_tokens = 500;
+        assert_cost(&service, &entry, 1_500.0 * 5e-07);
+
+        // A lower thinking price covers only the thinking.
+        entry.model = Some("sonar-deep-research".into());
+        assert_cost(&service, &entry, 1_000.0 * 8e-06 + 500.0 * 3e-06);
+    }
+
+    #[test]
+    fn test_explicit_cache_read_rate_wins() {
+        let service = service_from_json(
+            r#"{
+                "flat": {
+                    "input_cost_per_token": 1e-06,
+                    "cache_read_input_token_cost": 2e-07,
+                    "explicit_cache_read_input_token_cost": 1e-07
+                },
+                "tiered": { "tiered_pricing": [
+                    {"range": [0, 32000], "input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_read_input_token_cost": 2e-07, "explicit_cache_read_input_token_cost": 1e-07}
+                ] }
+            }"#,
+        );
+        for model in ["flat", "tiered"] {
+            let entry = make_entry(Some(model), 0, 0, 10_000, 0, None);
+            assert_cost(&service, &entry, 10_000.0 * 1e-07);
+        }
+    }
+
+    #[test]
+    fn test_unpublished_cache_rates_bill_as_input() {
+        let service = service_from_json(
+            r#"{ "no-discount": { "input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06 } }"#,
+        );
+        let mut entry = make_entry(Some("no-discount"), 0, 0, 1_000, 500, None);
+        assert_cost(&service, &entry, 1_500.0 * 1e-06);
+        entry.cache_creation_5m_tokens = 200;
+        entry.cache_creation_1h_tokens = 300;
+        assert_cost(&service, &entry, 1_500.0 * 1e-06);
+    }
+
+    #[test]
+    fn test_custom_pricing_unset_cache_rates_stay_free() {
+        let config: CustomPricingConfig =
+            toml::from_str("[models.\"mine\"]\ninput = 1.0\noutput = 2.0\n").unwrap();
+        let service = service_from_json("{}").with_custom_pricing(Some(config));
+        let entry = make_entry(Some("mine"), 1_000, 0, 1_000, 500, None);
+        assert_cost(&service, &entry, 1_000.0 * 1e-06);
+    }
+
+    #[test]
+    fn test_codex_fast_multiplier_is_the_litellm_priority_ratio() {
+        let service = service_from_json(GPT_6_1_SOL);
+        for (model, expected) in [
+            ("gpt-6.1-sol", 2.0 * 1_000.0 * 2e-06),
+            ("gpt-5.5", 2.5 * 1_000.0 * 5e-06),
+            ("GPT-5.5", 2.5 * 1_000.0 * 5e-06),
+            ("gpt-5.5-20260101", 2.5 * 1_000.0 * 5e-06),
+        ] {
+            let mut entry = make_entry(Some(model), 1_000, 0, 0, 0, None);
+            entry.source = Some("codex".into());
+            entry.fast_speed = true;
+            assert_cost(&service, &entry, expected);
+            entry.provider = Some("openai".into());
+            assert_cost(&service, &entry, expected);
+        }
+    }
+
+    #[test]
+    fn test_fast_multiplier_is_one_for_custom_providers_and_unpriced_models() {
+        let service = service_from_json(GPT_6_1_SOL);
+        let mut entry = make_entry(Some("gpt-5.5"), 1_000, 0, 0, 0, None);
+        entry.source = Some("codex".into());
+        entry.fast_speed = true;
+        entry.provider = Some("custom".into());
+        assert_cost(&service, &entry, 1_000.0 * 5e-06);
+        entry.provider = None;
+        entry.model = Some("codex-auto-review".into());
+        assert_cost(&service, &entry, 0.0);
+    }
+
+    #[test]
+    fn test_malformed_tiered_pricing_does_not_break_the_table() {
+        let service = service_from_json(
+            r#"{
+                "exa_ai/search": { "tiered_pricing": [{"input_cost_per_query": 0.007, "max_results_range": [0, 25]}] },
+                "not-a-list": { "input_cost_per_token": 1e-06, "tiered_pricing": "soon" },
+                "odd-elements": { "input_cost_per_token": 1e-06, "tiered_pricing": [null, 3, {"range": [0]}, {"range": "all"}] },
+                "good": { "tiered_pricing": [{"range": [0, 10], "input_cost_per_token": 2e-06}] }
+            }"#,
+        );
+        for model in ["not-a-list", "odd-elements"] {
+            let entry = make_entry(Some(model), 1_000, 0, 0, 0, None);
+            assert_cost(&service, &entry, 1_000.0 * 1e-06);
+        }
+        assert!(!service.cache.models["exa_ai/search"].has_any_pricing());
+        assert!(service.cache.models["good"].has_any_pricing());
+
+        // The trimmed snapshot and the disk cache are written from the struct.
+        let json = serde_json::to_string(&service.cache).unwrap();
+        let reloaded: PricingCache = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.models["good"].has_any_pricing());
+    }
+
+    #[test]
+    fn test_custom_pricing_keeps_litellm_priority_ratio() {
+        let config: CustomPricingConfig =
+            toml::from_str("[models.\"gpt-5.5\"]\ninput = 4.0\n").unwrap();
+        let service = service_from_json(GPT_6_1_SOL).with_custom_pricing(Some(config));
+        let mut entry = make_entry(Some("gpt-5.5"), 1_000, 0, 0, 0, None);
+        entry.source = Some("codex".into());
+        entry.fast_speed = true;
+        assert_cost(&service, &entry, 2.5 * 1_000.0 * 4e-06);
     }
 }

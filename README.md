@@ -264,25 +264,26 @@ existing snapshot/cache for that remote.
 > Sources that do record their own cost (Grok CLI, Cline, OpenCode, PI Agent, and older Claude logs) have it
 > used verbatim rather than estimated. The `~` marker is per source, not per entry: if any one entry in
 > a source lacks an upstream cost, the whole source is marked estimated. A Grok turn that reports no
-> cost of its own falls back to the pricing table, which has no bare `grok-4.6` key, so it contributes
-> $0 to the totals.
+> cost of its own is estimated from the pricing table's Grok rates.
 > Pricing works offline via a bundled snapshot when the network is unavailable.
+> Most models that LiteLLM has removed from its list are still priced at their last published rates.
 > 1h ephemeral cache writes are billed at their own higher rate, and Claude Code requests made in
-> fast mode (`/fast`) are billed at the provider's fast multiplier. A model LiteLLM has no price for
-> shows `?` instead of a cost, so a $0 row is never mistaken for free usage.
+> fast mode (`/fast`) are billed at the provider's fast multiplier. Where a vendor charges more for
+> long prompts (Haiku 5.5 above 100K, Gemini and Grok above 200K, GPT above 272K), the whole request
+> is billed at the higher rates. GitHub Copilot CLI and Grok CLI log only the total of several requests,
+> so their usage always gets the base rates. A model LiteLLM has no price for shows `?` instead of a
+> cost, so a $0 row is never mistaken for free usage.
 
 > Codex Fast costs follow the `thread_settings_applied.thread_settings.service_tier`
 > snapshots a session recorded: `priority` and legacy `fast` enable Fast pricing, other
 > or missing tiers use Standard. That event is the only place Codex writes the tier, and
 > many sessions contain none of them, so usage with no tier on file stays Standard rather
 > than inheriting today's local config. Expect Fast pricing to show up only for the
-> sessions that recorded it, not for every session you ran in Fast mode. Known model
-> multipliers match
-> [ccusage's model table](https://github.com/ccusage/ccusage/blob/main/rust/crates/ccusage-core/src/fast-multiplier-overrides.json)
-> (GPT-5.5: 2.5×; GPT-5.3-Codex, GPT-5.4, GPT-5.6/Sol/Terra/Luna, and GPT-6 Astra: 2×), and
-> a model with no published Fast rate stays at Standard. These are dollar cost estimates,
-> not ChatGPT credit balances. Upgrading recalculates dates with available logs while
-> preserving cached history whose logs are no longer available.
+> sessions that recorded it, not for every session you ran in Fast mode. The multiplier
+> comes from LiteLLM's Fast price for the model, and a model with no published Fast rate
+> stays at Standard. These are dollar cost estimates, not ChatGPT credit balances. Upgrading
+> recalculates dates with available logs while preserving cached history whose logs are no
+> longer available.
 
 ### Environment Variables
 
@@ -305,7 +306,7 @@ Each source's data directory can be overridden (matching the upstream CLI's own 
 export CLAUDE_CONFIG_DIR="/path/to/.claude"
 ```
 
-Custom pricing (including `web_search` / `web_fetch` per-request rates) can be set in `~/.toktrack/pricing.toml`. Enter every rate in US dollars: token rates as USD per 1M tokens, and `web_search` / `web_fetch` as USD per request. toktrack has no currency setting; all costs are computed, summed and shown in USD.
+Custom pricing can be set in `~/.toktrack/pricing.toml`. Enter every rate in US dollars: token rates as USD per 1M tokens, and `web_search_per_request` / `web_fetch_per_request` (under `[global]`) as USD per request. Rates ending in `_above_200k` replace the base rates for a whole request whose prompt passes 200K tokens. toktrack has no currency setting; all costs are computed, summed and shown in USD.
 
 
 ## Performance
