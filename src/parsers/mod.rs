@@ -8,6 +8,7 @@ mod copilot;
 pub mod discovery;
 mod gemini;
 mod grok;
+mod omp;
 mod opencode;
 mod pi_agent;
 mod qwen;
@@ -19,6 +20,7 @@ pub use codex::{CodexParser, ARCHIVED_SESSIONS_DIR, SESSIONS_DIR};
 pub use copilot::CopilotParser;
 pub use gemini::GeminiParser;
 pub use grok::GrokParser;
+pub use omp::OmpParser;
 pub use opencode::OpenCodeParser;
 pub use pi_agent::PiAgentParser;
 pub use qwen::QwenParser;
@@ -228,6 +230,7 @@ impl ParserRegistry {
                 SourceInstance::local(Box::new(AntigravityParser::new())),
                 SourceInstance::local(Box::new(GrokParser::new())),
                 SourceInstance::local(Box::new(ClineParser::new())),
+                SourceInstance::local(Box::new(OmpParser::new())),
             ],
         }
     }
@@ -276,7 +279,7 @@ mod tests {
     #[test]
     fn test_registry_default_parsers() {
         let registry = ParserRegistry::new();
-        assert_eq!(registry.sources().len(), 10);
+        assert_eq!(registry.sources().len(), 11);
         assert!(registry.get("claude-code").is_some());
         assert!(registry.get("copilot").is_some());
         assert!(registry.get("codex").is_some());
@@ -287,6 +290,7 @@ mod tests {
         assert!(registry.get("antigravity").is_some());
         assert!(registry.get("grok").is_some());
         assert!(registry.get("cline").is_some());
+        assert!(registry.get("omp").is_some());
     }
 
     #[test]
@@ -342,8 +346,8 @@ mod tests {
             ))),
         )]);
 
-        assert_eq!(registry.sources().len(), 11);
-        assert_eq!(registry.sources()[10].id, "codex@testbox");
+        assert_eq!(registry.sources().len(), 12);
+        assert_eq!(registry.sources()[11].id, "codex@testbox");
     }
 
     #[test]
@@ -410,7 +414,7 @@ mod tests {
         let parser = ClaudeCodeParser::with_data_dir(PathBuf::from("tests/fixtures"));
         let files = parser.collect_files();
         // Every `**/*.jsonl` under tests/fixtures, all sources included.
-        assert_eq!(files.len(), 31);
+        assert_eq!(files.len(), 35);
     }
     // A data directory whose name contains glob metacharacters must still be
     // matched literally. Otherwise the glob resolves to nothing and every

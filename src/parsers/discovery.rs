@@ -15,6 +15,9 @@
 //! - Grok: `GROK_HOME` (root; sessions under `$GROK_HOME/sessions`)
 //! - Cline: `CLINE_SESSION_DATA_DIR` (sessions dir) then `CLINE_DATA_DIR` (data
 //!   dir) then `CLINE_DIR` (root; data under `$CLINE_DIR/data`)
+//! - omp: `PI_CONFIG_DIR` (config root's name in the home directory) and
+//!   `XDG_DATA_HOME` (sessions under `$XDG_DATA_HOME/omp/sessions`, if
+//!   `$XDG_DATA_HOME/omp` exists; not on Windows)
 
 use std::path::PathBuf;
 
