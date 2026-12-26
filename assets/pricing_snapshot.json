@@ -16217,6 +16217,9 @@
     "input_cost_per_token": 2.25e-7,
     "output_cost_per_token": 9e-7,
     "cache_read_input_token_cost": 4.5e-8,
+    "input_cost_per_token_above_512k_tokens": 4.5e-7,
+    "output_cost_per_token_above_512k_tokens": 1.8e-6,
+    "cache_read_input_token_cost_above_512k_tokens": 9e-8,
     "search_context_cost_per_query": {
       "search_context_size_low": 0.01,
       "search_context_size_medium": 0.01,
@@ -16237,6 +16240,9 @@
     "input_cost_per_token": 3.375e-7,
     "output_cost_per_token": 1.35e-6,
     "cache_read_input_token_cost": 6.75e-8,
+    "input_cost_per_token_above_512k_tokens": 6.75e-7,
+    "output_cost_per_token_above_512k_tokens": 2.7e-6,
+    "cache_read_input_token_cost_above_512k_tokens": 1.35e-7,
     "search_context_cost_per_query": {
       "search_context_size_low": 0.01,
       "search_context_size_medium": 0.01,
@@ -24974,7 +24980,10 @@
   "minimax/MiniMax-M3": {
     "input_cost_per_token": 3e-7,
     "output_cost_per_token": 1.2e-6,
-    "cache_read_input_token_cost": 6e-8
+    "cache_read_input_token_cost": 6e-8,
+    "input_cost_per_token_above_512k_tokens": 6e-7,
+    "output_cost_per_token_above_512k_tokens": 2.4e-6,
+    "cache_read_input_token_cost_above_512k_tokens": 1.2e-7
   },
   "minimax/MiniMax-M3.1-Flash": {
     "input_cost_per_token": 1.5e-7,
@@ -24984,7 +24993,10 @@
   "minimax/minimax-latest": {
     "input_cost_per_token": 3e-7,
     "output_cost_per_token": 1.2e-6,
-    "cache_read_input_token_cost": 6e-8
+    "cache_read_input_token_cost": 6e-8,
+    "input_cost_per_token_above_512k_tokens": 6e-7,
+    "output_cost_per_token_above_512k_tokens": 2.4e-6,
+    "cache_read_input_token_cost_above_512k_tokens": 1.2e-7
   },
   "mistral.devstral-2-123b": {
     "input_cost_per_token": 4e-7,
@@ -32874,7 +32886,10 @@
   "streamlake/minimax-m3": {
     "input_cost_per_token": 6e-7,
     "output_cost_per_token": 2.4e-6,
-    "cache_read_input_token_cost": 1.2e-7
+    "cache_read_input_token_cost": 1.2e-7,
+    "input_cost_per_token_above_512k_tokens": 1.2e-6,
+    "output_cost_per_token_above_512k_tokens": 4.8e-6,
+    "cache_read_input_token_cost_above_512k_tokens": 2.4e-7
   },
   "streamlake/qwen3.5-397b-a17b": {
     "input_cost_per_token": 6e-7,
@@ -33131,7 +33146,10 @@
     "input_cost_per_token": 3e-7,
     "output_cost_per_token": 1.2e-6,
     "cache_read_input_token_cost": 6e-8,
-    "cache_creation_input_token_cost": 0.0
+    "cache_creation_input_token_cost": 0.0,
+    "input_cost_per_token_above_512k_tokens": 6e-7,
+    "output_cost_per_token_above_512k_tokens": 2.4e-6,
+    "cache_read_input_token_cost_above_512k_tokens": 1.2e-7
   },
   "tencent/minimax-m3.1-flash": {
     "input_cost_per_token": 1.5e-7,

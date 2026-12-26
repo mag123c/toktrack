@@ -82,6 +82,8 @@ pub struct ModelPricing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token_above_272k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_cost_per_token_above_512k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token_above_100k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token_above_128k_tokens: Option<f64>,
@@ -92,11 +94,15 @@ pub struct ModelPricing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token_above_272k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_cost_per_token_above_512k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_token_cost_above_100k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_token_cost_above_200k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_token_cost_above_272k_tokens: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_token_cost_above_512k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_token_cost_above_100k_tokens: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +303,7 @@ impl ModelPricing {
                             (200_000, self.input_cost_per_token_above_200k_tokens),
                             (256_000, self.input_cost_per_token_above_256k_tokens),
                             (272_000, self.input_cost_per_token_above_272k_tokens),
+                            (512_000, self.input_cost_per_token_above_512k_tokens),
                         ],
                     ),
                     over(
@@ -307,6 +314,7 @@ impl ModelPricing {
                             (200_000, self.output_cost_per_token_above_200k_tokens),
                             (256_000, self.output_cost_per_token_above_256k_tokens),
                             (272_000, self.output_cost_per_token_above_272k_tokens),
+                            (512_000, self.output_cost_per_token_above_512k_tokens),
                         ],
                     ),
                     self.output_cost_per_reasoning_token,
@@ -317,6 +325,7 @@ impl ModelPricing {
                                 (100_000, self.cache_read_input_token_cost_above_100k_tokens),
                                 (200_000, self.cache_read_input_token_cost_above_200k_tokens),
                                 (272_000, self.cache_read_input_token_cost_above_272k_tokens),
+                                (512_000, self.cache_read_input_token_cost_above_512k_tokens),
                             ],
                         )
                     }),
@@ -3282,13 +3291,15 @@ web_search_per_request = 0.01
             r#"{
                 "at-128k": { "input_cost_per_token": 1e-06, "input_cost_per_token_above_128k_tokens": 2e-06 },
                 "at-256k": { "input_cost_per_token": 1e-06, "input_cost_per_token_above_256k_tokens": 2e-06 },
-                "at-272k": { "input_cost_per_token": 1e-06, "input_cost_per_token_above_272k_tokens": 2e-06 }
+                "at-272k": { "input_cost_per_token": 1e-06, "input_cost_per_token_above_272k_tokens": 2e-06 },
+                "at-512k": { "input_cost_per_token": 1e-06, "input_cost_per_token_above_512k_tokens": 2e-06 }
             }"#,
         );
         for (model, threshold) in [
             ("at-128k", 128_000),
             ("at-256k", 256_000),
             ("at-272k", 272_000),
+            ("at-512k", 512_000),
         ] {
             let at = make_entry(Some(model), threshold, 0, 0, 0, None);
             assert_cost(&service, &at, threshold as f64 * 1e-06);
