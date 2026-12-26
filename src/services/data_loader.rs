@@ -228,6 +228,7 @@ impl DataLoaderService {
                 &source.id,
                 &entries,
                 preserve_updated_at,
+                parser.log_retention_days(),
             ) {
                 Ok((summaries, warning)) => {
                     if warning.is_some() && cache_warning.is_none() {
@@ -307,7 +308,12 @@ impl DataLoaderService {
             if let Some(cs) = &self.cache_service {
                 let preserve_updated_at =
                     source.stale || (!parser.data_dir().exists() && entries.is_empty());
-                match cs.load_or_compute_with_staleness(&source.id, &entries, preserve_updated_at) {
+                match cs.load_or_compute_with_staleness(
+                    &source.id,
+                    &entries,
+                    preserve_updated_at,
+                    parser.log_retention_days(),
+                ) {
                     Ok((summaries, warning)) => {
                         if warning.is_some() && cache_warning.is_none() {
                             cache_warning = warning;
@@ -1603,5 +1609,73 @@ mod tests {
             serde_json::to_value(&warm.source_summaries).unwrap(),
             serde_json::to_value(&result.source_summaries).unwrap()
         );
+    }
+
+    /// Claude Code deletes transcripts after 30 days, so a full re-parse after a
+    /// `CACHE_VERSION` bump sees only leftovers of older days. Neither load path
+    /// may replace the complete cached day with them.
+    #[test]
+    fn test_version_bump_keeps_claude_days_with_deleted_transcripts() {
+        for warm in [true, false] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let cache_dir = temp_dir.path().join("cache");
+            let projects = temp_dir.path().join("projects");
+            std::fs::create_dir_all(&cache_dir).unwrap();
+            std::fs::create_dir_all(&projects).unwrap();
+            let old_day = Local::now().date_naive() - chrono::Duration::days(40);
+            let noon = Local
+                .from_local_datetime(&old_day.and_hms_opt(12, 0, 0).unwrap())
+                .unwrap()
+                .to_utc()
+                .to_rfc3339();
+            std::fs::write(
+                projects.join("s.jsonl"),
+                format!(
+                    r#"{{"timestamp":"{noon}","message":{{"id":"m","model":"claude-opus-4-5","usage":{{"input_tokens":7,"output_tokens":1}}}}}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                cache_dir.join("claude-code_daily.json"),
+                format!(
+                    r#"{{"cli":"claude-code","version":0,"updated_at":0,"summaries":[
+                    {{"date":"{old_day}","total_input_tokens":5000,"total_output_tokens":0,
+                      "total_cache_read_tokens":0,"total_cache_creation_tokens":0,
+                      "total_cost_usd":0.0,"models":{{}},"projects":{{}}}}]}}"#
+                ),
+            )
+            .unwrap();
+            // Priced from an empty local list, so no test run reaches the network.
+            let pricing_path = temp_dir.path().join("pricing.json");
+            std::fs::write(
+                &pricing_path,
+                format!(
+                    r#"{{"fetched_at":{},"models":{{}}}}"#,
+                    chrono::Utc::now().timestamp()
+                ),
+            )
+            .unwrap();
+            let cache_service = DailySummaryCacheService::with_cache_dir(cache_dir);
+            if warm {
+                // A current cache for any source selects the warm path.
+                cache_service.load_or_compute("codex", &[]).unwrap();
+            }
+            let service = DataLoaderService {
+                registry: ParserRegistry::with_sources(vec![
+                    SourceInstance::local(Box::new(
+                        crate::parsers::ClaudeCodeParser::with_data_dir(projects),
+                    )),
+                    SourceInstance::local(Box::new(CodexParser::with_data_dir(
+                        temp_dir.path().join("none"),
+                    ))),
+                ]),
+                cache_service: Some(cache_service),
+                pricing: PricingService::from_cache_only_with_path(&pricing_path),
+            };
+            assert_eq!(service.has_valid_cache(), warm);
+            let result = service.load().unwrap();
+            assert_eq!(result.summaries.len(), 1);
+            assert_eq!(result.summaries[0].total_input_tokens, 5000, "warm={warm}");
+        }
     }
 }

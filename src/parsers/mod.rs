@@ -56,7 +56,7 @@ pub(super) fn glob_patterns_under(dir: &Path, patterns: &[&str]) -> Vec<PathBuf>
     out
 }
 
-/// Deduplicate by `message_id:request_id` (same as ccusage); the first copy wins.
+/// Deduplicate by `UsageEntry::dedup_hash`; the first copy wins.
 pub(crate) fn dedup_entries(entries: Vec<UsageEntry>) -> Vec<UsageEntry> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut deduped: Vec<UsageEntry> = Vec::with_capacity(entries.len());
@@ -96,6 +96,13 @@ pub trait CLIParser: Send + Sync {
     /// alone (losing that day's other, non-recent sessions).
     fn retroactive_reconciliation(&self) -> bool {
         false
+    }
+
+    /// Days after which the tool deletes its own logs, if it does so by default.
+    /// A day at least this old may have only part of its logs left, so the cache
+    /// must not replace it with a smaller recomputed one.
+    fn log_retention_days(&self) -> Option<i64> {
+        None
     }
 
     /// Parse all files in parallel using rayon, with deduplication
@@ -138,7 +145,12 @@ pub trait CLIParser: Send + Sync {
             })
             .collect();
 
-        Ok(dedup_entries(all_entries))
+        Ok(self.dedup(all_entries))
+    }
+
+    /// Drop repeated copies of the same usage.
+    fn dedup(&self, entries: Vec<UsageEntry>) -> Vec<UsageEntry> {
+        dedup_entries(entries)
     }
 }
 

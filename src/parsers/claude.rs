@@ -3,6 +3,8 @@
 use crate::types::{Result, ToktrackError, UsageEntry};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -227,6 +229,13 @@ impl CLIParser for ClaudeCodeParser {
         "**/*.jsonl"
     }
 
+    /// Claude Code's default `cleanupPeriodDays`. The setting itself is not read:
+    /// raising it does not bring back transcripts that are already gone. Days
+    /// younger than this are not protected for users who lowered it.
+    fn log_retention_days(&self) -> Option<i64> {
+        Some(30)
+    }
+
     fn parse_file(&self, path: &Path) -> Result<Vec<UsageEntry>> {
         let file = File::open(path).map_err(ToktrackError::Io)?;
         let reader = BufReader::new(file);
@@ -263,6 +272,30 @@ impl CLIParser for ClaudeCodeParser {
         }
 
         Ok(entries)
+    }
+
+    /// Claude Code writes one line per content block of a response, and earlier
+    /// lines can carry a partial `output_tokens`. Keep the copy with the most
+    /// tokens, in the first copy's place.
+    fn dedup(&self, entries: Vec<UsageEntry>) -> Vec<UsageEntry> {
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut deduped: Vec<UsageEntry> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry.dedup_hash().map(|hash| index.entry(hash)) {
+                Some(Entry::Occupied(slot)) => {
+                    let kept = &mut deduped[*slot.get()];
+                    if entry.total_tokens() > kept.total_tokens() {
+                        *kept = entry;
+                    }
+                }
+                Some(Entry::Vacant(slot)) => {
+                    slot.insert(deduped.len());
+                    deduped.push(entry);
+                }
+                None => deduped.push(entry),
+            }
+        }
+        deduped
     }
 }
 
@@ -304,6 +337,35 @@ mod tests {
         assert_eq!(e.reasoning_tokens, 0); // folded into output by Anthropic
         assert_eq!(e.reported_total_tokens, None);
         assert_eq!(e.cost_usd, None); // modern logs omit costUSD → LiteLLM-calculated
+    }
+
+    #[test]
+    fn test_parse_all_keeps_fullest_copy_of_a_response() {
+        let line = |id: &str, output: u64| {
+            format!(
+                r#"{{"timestamp":"2026-05-20T10:00:00Z","requestId":"req-{id}","message":{{"id":"msg-{id}","model":"claude-opus-4-1-20250805","usage":{{"input_tokens":10,"output_tokens":{output},"cache_creation_input_tokens":11862,"cache_read_input_tokens":15555}}}}}}"#
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // `a` grows while it streams and is followed by a smaller copy.
+        let session = [
+            line("a", 3),
+            line("b", 7),
+            line("a", 3),
+            line("a", 619),
+            line("a", 3),
+        ];
+        std::fs::write(dir.path().join("session.jsonl"), session.join("\n")).unwrap();
+
+        let entries = ClaudeCodeParser::with_data_dir(dir.path().to_path_buf())
+            .parse_all()
+            .unwrap();
+
+        let got: Vec<_> = entries
+            .iter()
+            .map(|e| (e.message_id.as_deref().unwrap(), e.output_tokens))
+            .collect();
+        assert_eq!(got, [("msg-a", 619), ("msg-b", 7)]);
     }
 
     #[test]
