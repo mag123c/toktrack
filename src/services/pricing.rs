@@ -424,15 +424,30 @@ impl PricingCache {
     }
 }
 
-/// Model name behind a table key, or `None` for a third-party listing. Some
-/// vendors are listed only under their own prefix; Alibaba also resells other
-/// families under `dashscope/`, so only its own are accepted.
+/// Vendors listed only under their own prefix, with the family that is theirs:
+/// Alibaba, for one, also resells other vendors' models under `dashscope/`.
+const VENDOR_PREFIXES: [(&str, &str); 6] = [
+    ("gemini/", ""),
+    ("xai/", "grok"),
+    ("dashscope/", "qwen"),
+    ("zai/", "glm"),
+    ("moonshot/", "kimi"),
+    ("minimax/", "minimax"),
+];
+
+/// LiteLLM lacks many variants of these vendors' models (`glm-5.3-flashx`), and
+/// a variant often costs more than the base model, so only full names match.
+const FULL_NAME_VENDORS: [&str; 3] = ["zai/", "moonshot/", "minimax/"];
+
+/// Model name behind a table key, or `None` for a third-party listing.
 pub fn first_party_name(key: &str) -> Option<&str> {
-    let name = [("gemini/", ""), ("xai/", "grok"), ("dashscope/", "qwen")]
+    let name = VENDOR_PREFIXES
         .iter()
         .find_map(|(prefix, family)| {
-            key.strip_prefix(prefix)
-                .filter(|name| name.starts_with(family))
+            key.strip_prefix(prefix).filter(|name| {
+                name.get(..family.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(family))
+            })
         })
         .unwrap_or(key);
     (!name.contains('/')).then_some(name)
@@ -955,10 +970,14 @@ impl PricingService {
                 continue;
             };
             let rank = (name.len(), std::cmp::Reverse(key.len()));
-            let found = lower.contains(name)
-                || written.match_indices(name).any(|(at, _)| {
-                    !written[at + name.len()..].starts_with(|c: char| c.is_ascii_digit())
-                });
+            let found = if FULL_NAME_VENDORS.iter().any(|v| key_lower.starts_with(v)) {
+                written.rsplit('/').next() == Some(name)
+            } else {
+                lower.contains(name)
+                    || written.match_indices(name).any(|(at, _)| {
+                        !written[at + name.len()..].starts_with(|c: char| c.is_ascii_digit())
+                    })
+            };
             if !name.is_empty() && found && best.is_none_or(|(r, _)| rank > r) {
                 best = Some((rank, key));
             }
@@ -1546,6 +1565,30 @@ mod tests {
             service_with_input_rates(&[("dashscope/qwen3.7-max", 1.0), ("xai/grok-4.6", 2.0)]);
         assert_eq!(input_rate(&service, "qwen3.7-max"), Some(1.0));
         assert_eq!(input_rate(&service, "grok-4.6"), Some(2.0));
+    }
+
+    #[test]
+    fn test_glm_kimi_and_minimax_ids_match_by_their_full_name() {
+        let service = service_with_input_rates(&[
+            ("zai/glm-5", 1.0),
+            ("zai/glm-5.3-flash", 2.0),
+            ("moonshot/kimi-k2.7-code", 3.0),
+            ("minimax/MiniMax-M2", 4.0),
+        ]);
+        for (model, rate) in [
+            ("glm-5", Some(1.0)),
+            ("GLM-5.3-Flash", Some(2.0)),
+            ("z-ai/glm-5.3-flash", Some(2.0)),
+            ("kimi-k2.7-code", Some(3.0)),
+            ("MiniMax-M2", Some(4.0)),
+            // Variants with their own price, which LiteLLM does not list.
+            ("glm-5-turbo", None),
+            ("glm-5.3-flashx", None),
+            ("kimi-k2.7-code-highspeed", None),
+            ("MiniMax-M2.7", None),
+        ] {
+            assert_eq!(input_rate(&service, model), rate, "{model}");
+        }
     }
 
     #[test]
@@ -2874,6 +2917,10 @@ web_search_per_request = 0.01
             ("gemini/gemma-3", Some("gemma-3")),
             ("xai/grok-4.6", Some("grok-4.6")),
             ("dashscope/qwen3.7-max", Some("qwen3.7-max")),
+            ("zai/glm-5.4", Some("glm-5.4")),
+            ("moonshot/kimi-k3", Some("kimi-k3")),
+            ("minimax/MiniMax-M3", Some("MiniMax-M3")),
+            ("minimax/speech-02-hd", None),
             ("dashscope/glm-5.2", None),
             ("dashscope/kimi-k2.7-code", None),
             ("xai/other-model", None),
