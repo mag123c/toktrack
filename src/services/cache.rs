@@ -163,9 +163,9 @@ impl DailySummaryCacheService {
     /// the previous `updated_at` watermark (or `0` if none existed) so files
     /// delivered later with older mtimes are not skipped by the warm path.
     ///
-    /// `log_retention_days` is the age at which the source's tool starts deleting
-    /// logs. From that age on, a recomputed day holding fewer tokens than the
-    /// cached one was built from leftover logs, so the cached day is kept.
+    /// `log_retention_days` is the age from which the source's logs may be
+    /// incomplete (see [`crate::parsers::CLIParser::log_retention_days`]). From
+    /// that age on, a cached day is kept over a recomputed one with fewer tokens.
     pub fn load_or_compute_with_staleness(
         &self,
         cli: &str,
@@ -1259,7 +1259,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sources_that_delete_old_logs_declare_it() {
+    fn test_sources_that_lose_old_logs_declare_it() {
         use crate::parsers::ParserRegistry;
         let registry = ParserRegistry::new();
         let declared: Vec<(&str, i64)> = registry
@@ -1267,7 +1267,10 @@ mod tests {
             .iter()
             .filter_map(|s| Some((s.id.as_str(), s.parser.log_retention_days()?)))
             .collect();
-        assert_eq!(declared, [("claude-code", 30), ("gemini", 30)]);
+        assert_eq!(
+            declared,
+            [("claude-code", 30), ("codex", 30), ("gemini", 30)]
+        );
     }
 
     #[test]

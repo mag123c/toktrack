@@ -351,7 +351,7 @@ Custom pricing (including `web_search` / `web_fetch` per-request rates) can be s
 └── pricing.json                 # LiteLLM pricing (1h TTL)
 ```
 
-Past dates in each `*_daily.json` are kept after the CLI deletes its session files. A normal run recomputes only the days since the previous run; an update that improves counting recomputes every day whose session files still exist. Claude Code and Gemini CLI delete session files after 30 days by default, so days that old are never replaced by a smaller recount and your cost history stays in the cache.
+Past dates in each `*_daily.json` are kept after the CLI deletes its session files. A normal run recomputes only the days since the previous run; an update that improves counting recomputes every day whose session files still exist. Claude Code and Gemini CLI delete session files after 30 days by default, and Codex session files may be removed to free disk space. For these three, days that old are never replaced by a smaller recount, so your cost history stays in the cache.
 
 ### See Exactly What's Preserved
 
