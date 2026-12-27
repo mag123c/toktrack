@@ -1,5 +1,26 @@
 # Changelog
 
+## [2.23.1](https://github.com/mag123c/toktrack/compare/v2.23.0...v2.23.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cache:** keep Codex days whose rollouts were partly deleted ([#324](https://github.com/mag123c/toktrack/issues/324)) ([bef4e0d](https://github.com/mag123c/toktrack/commit/bef4e0d34074d6cd84428564f30e5e8df6d56679))
+* **cache:** keep days whose session logs were already deleted ([#317](https://github.com/mag123c/toktrack/issues/317)) ([0dc1564](https://github.com/mag123c/toktrack/commit/0dc1564c7c6ffc633791fde194081bce9f0a53e6))
+* **parser:** count model calls that Codex, Pi and Antigravity log outside normal turns ([#318](https://github.com/mag123c/toktrack/issues/318)) ([9b7224e](https://github.com/mag123c/toktrack/commit/9b7224ea163cb3184c1b3e04a91dcc158686732f))
+* **parser:** keep the fullest copy of a streamed Claude response ([#320](https://github.com/mag123c/toktrack/issues/320)) ([1acf835](https://github.com/mag123c/toktrack/commit/1acf8359b3529313945c31428586e8bb803241dc))
+* **parser:** price Codex tiers and cache writes, and Claude US-only inference ([#330](https://github.com/mag123c/toktrack/issues/330)) ([88b63dc](https://github.com/mag123c/toktrack/commit/88b63dc392a670eac02057e16b9ada11238db21e))
+* **parser:** read session logs from the places CLIs now write them ([#326](https://github.com/mag123c/toktrack/issues/326)) ([daa63d0](https://github.com/mag123c/toktrack/commit/daa63d045d065ffce6f1d1c16058b9d0d46b40c3))
+* **services:** apply announced price changes from their start date ([#329](https://github.com/mag123c/toktrack/issues/329)) ([74d1a3f](https://github.com/mag123c/toktrack/commit/74d1a3fb6cc69cb07926b4f4873fce0103e4d7f7))
+* **services:** bill long prompts, Fast and Qwen by the published rules ([#328](https://github.com/mag123c/toktrack/issues/328)) ([a0d84cc](https://github.com/mag123c/toktrack/commit/a0d84cc7ef840e8c669dd9bb3a21b081708df861))
+* **services:** keep prices of retired models and price Qwen, Grok, GLM, Kimi and MiniMax ([#327](https://github.com/mag123c/toktrack/issues/327)) ([525df7b](https://github.com/mag123c/toktrack/commit/525df7bca757436be4cf5b378cedb8ceeec8dd28))
+* **services:** price dotted model names with a prefix or suffix ([#321](https://github.com/mag123c/toktrack/issues/321)) ([c995ef5](https://github.com/mag123c/toktrack/commit/c995ef5af8c912cd25e8a32dcb3b73933e3c0bd7))
+
+
+### Performance
+
+* **services:** scan the price table once per model name ([#325](https://github.com/mag123c/toktrack/issues/325)) ([258ab66](https://github.com/mag123c/toktrack/commit/258ab66e50f54be5e6012813f3beb04102a6fccf))
+
 ## [2.23.0](https://github.com/mag123c/toktrack/compare/v2.22.0...v2.23.0) (2026-12-14)
 
 

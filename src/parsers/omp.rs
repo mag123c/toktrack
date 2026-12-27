@@ -250,7 +250,7 @@ fn usage_entry(line: OmpLine, project: Option<&str>) -> Option<UsageEntry> {
         .cttl
         .map_or((0, 0), |ttl| (ttl.five_minutes, ttl.one_hour));
     Some(UsageEntry {
-        fast_speed: false,
+        price_modifiers: Default::default(),
         timestamp: timestamp.with_timezone(&Utc),
         model: model.map(String::from),
         input_tokens: usage.input,

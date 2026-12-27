@@ -1,6 +1,6 @@
 [package]
 name = "toktrack"
-version = "2.23.0"
+version = "2.23.1"
 edition = "2021"
 description = "Never lose your AI coding cost history — fast token & cost tracker for Claude Code, Codex, Gemini, Qwen Code, OpenCode & PI Agent with a persistent cache"
 license = "MIT"
@@ -43,7 +43,7 @@ thiserror = "2"
 anyhow = "1"
 
 # HTTP (for LiteLLM pricing) - rustls for cross-compile compatibility
-reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls", "gzip"] }
 
 # File locking (for cache race condition prevention)
 fs2 = "0.4"

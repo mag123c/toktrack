@@ -43,13 +43,9 @@ use super::CLIParser;
 /// input, $6/M output, $0.50/M cache read) to every digit across three real
 /// turns.
 ///
-/// The reported figure is preferred over toktrack's pricing table for two
-/// reasons: the bare model id (`grok-4.6`) is absent from the LiteLLM snapshot
-/// (only the provider-prefixed `xai/grok-4.6` exists, which `get_pricing`'s
-/// fallback scan skips because it contains `/`), and xAI applies its
-/// above-200k tier per API call while `tiered_cost` applies it per entry — a
-/// turn whose cache reads exceed 200k across several sub-200k calls would
-/// otherwise be over-billed.
+/// The reported figure is preferred over toktrack's pricing table because xAI
+/// applies its above-200k rates per API call, while one entry sums a whole turn
+/// of several calls, so token totals cannot tell which rate applied.
 const COST_USD_TICKS_PER_USD: f64 = 1e10;
 
 /// One line of `updates.jsonl`.
@@ -284,7 +280,7 @@ impl GrokParser {
         let dedup_seed = ctx.event_id.or(ctx.prompt_id);
 
         UsageEntry {
-            fast_speed: false,
+            price_modifiers: Default::default(),
             timestamp: ctx.timestamp,
             model: model.map(String::from),
             input_tokens: mapped.input_tokens,

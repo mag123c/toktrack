@@ -1,6 +1,6 @@
 //! Codex CLI JSONL parser
 
-use crate::types::{Result, ToktrackError, UsageEntry};
+use crate::types::{PriceModifiers, Result, Speed, ToktrackError, UsageEntry};
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
@@ -136,6 +136,10 @@ struct CodexPayload {
     /// `session_meta`) payloads; used as the project identifier.
     #[serde(default)]
     cwd: Option<String>,
+    /// Usage of one request, on `token_usage_record` lines. Kept untyped so a
+    /// different `usage` shape on another line cannot make that line unreadable.
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -145,18 +149,46 @@ struct CodexInfo {
     last_token_usage: Option<CodexTokenUsage>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, Default)]
 struct CodexTokenUsage {
     input_tokens: u64,
     output_tokens: u64,
+    /// Part of `input_tokens`.
     #[serde(default)]
     cached_input_tokens: u64,
+    /// Part of `input_tokens`.
+    #[serde(default)]
+    cache_write_input_tokens: u64,
     /// Not billed separately; only part of the fork-dedup snapshot identity.
     #[serde(default)]
     reasoning_output_tokens: u64,
     /// Not billed separately; only part of the fork-dedup snapshot identity.
     #[serde(default)]
     total_tokens: u64,
+}
+
+impl CodexTokenUsage {
+    fn is_empty(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0 && self.cached_input_tokens == 0
+    }
+
+    /// Usage since `earlier`, a previous cumulative snapshot.
+    fn since(&self, earlier: &Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_sub(earlier.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(earlier.output_tokens),
+            cached_input_tokens: self
+                .cached_input_tokens
+                .saturating_sub(earlier.cached_input_tokens),
+            cache_write_input_tokens: self
+                .cache_write_input_tokens
+                .saturating_sub(earlier.cache_write_input_tokens),
+            reasoning_output_tokens: self
+                .reasoning_output_tokens
+                .saturating_sub(earlier.reasoning_output_tokens),
+            total_tokens: self.total_tokens.saturating_sub(earlier.total_tokens),
+        }
+    }
 }
 
 /// Raw token data extracted from a token_count event
@@ -245,6 +277,14 @@ impl CodexParser {
             };
         }
 
+        if data.line_type == "token_usage_record" {
+            return payload
+                .usage
+                .as_ref()
+                .and_then(|usage| CodexTokenUsage::deserialize(usage).ok())
+                .map_or(ParseResult::Skip, ParseResult::UsageRecord);
+        }
+
         if data.line_type != "event_msg" {
             return ParseResult::Skip;
         }
@@ -254,16 +294,24 @@ impl CodexParser {
             None => return ParseResult::Skip,
         };
 
+        if payload_type == "task_started" {
+            return ParseResult::TurnStarted;
+        }
+
         if payload_type == "thread_settings_applied" {
             // Settings are snapshots. Missing, null, or unknown tiers must clear
-            // an earlier Fast setting rather than silently carrying it forward.
-            let fast = payload
+            // an earlier tier rather than silently carrying it forward.
+            let tier = payload
                 .thread_settings
                 .as_ref()
                 .and_then(|settings| settings.get("service_tier"))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|tier| matches!(tier, "priority" | "fast"));
-            return ParseResult::Speed(fast);
+                .and_then(serde_json::Value::as_str);
+            return ParseResult::Speed(match tier {
+                Some("priority" | "fast") => Speed::Fast,
+                Some("flex") => Speed::Flex,
+                Some("ultrafast") => Speed::Ultrafast,
+                _ => Speed::Standard,
+            });
         }
 
         if payload_type != "token_count" {
@@ -302,7 +350,8 @@ impl CodexParser {
 /// Result of parsing a single line
 enum ParseResult {
     Skip,
-    Speed(bool),
+    TurnStarted,
+    Speed(Speed),
     TurnContext {
         model: Option<String>,
         cwd: Option<String>,
@@ -313,6 +362,7 @@ enum ParseResult {
         provider: Option<String>,
         cwd: Option<String>,
     },
+    UsageRecord(CodexTokenUsage),
     TokenCount(TokenCountData),
 }
 
@@ -538,24 +588,26 @@ impl CodexParser {
         let reader = open_rollout(path).map_err(ToktrackError::Io)?;
         let mut entries: Vec<UsageEntry> = Vec::new();
         let mut current_model: Option<String> = None;
-        let mut fast_speed = false;
+        // A running turn keeps the tier it started with; the tier chosen last
+        // applies from the next turn.
+        let mut speed = Speed::Standard;
+        let mut chosen_speed: Option<Speed> = None;
+        let mut in_turn = false;
         let mut primary_session: Option<String> = None;
         let mut session_id: Option<String> = None;
         let mut fork_edges: ForkEdges = Vec::new();
         let mut current_provider: Option<String> = None;
         let mut current_project: Option<String> = None;
-        let mut prev_totals = CodexTokenUsage {
-            input_tokens: 0,
-            output_tokens: 0,
-            cached_input_tokens: 0,
-            reasoning_output_tokens: 0,
-            total_tokens: 0,
-        };
+        let mut prev_totals = CodexTokenUsage::default();
         // Codex re-emits the same token_count event (byte-identical total AND
         // last usage) within one response, so consecutive identical snapshots
         // must collapse. Both fields key the identity: `last` alone would also
         // drop a turn whose `total` genuinely advanced while `last` repeated.
         let mut prev_key: Option<(u64, u64, u64, u64, u64, u64)> = None;
+        // Newer Codex logs each request's usage just before its token_count. The
+        // record is authoritative: after a compaction the token_count reports no
+        // usage at all, and after a cut-off response it repeats the previous `last`.
+        let mut pending_record: Option<CodexTokenUsage> = None;
 
         for line_result in reader.lines() {
             let line = match line_result {
@@ -573,7 +625,17 @@ impl CodexParser {
             let mut line_bytes = line.into_bytes();
             match self.parse_line(&mut line_bytes) {
                 ParseResult::Skip => {}
-                ParseResult::Speed(fast) => fast_speed = fast,
+                ParseResult::TurnStarted => {
+                    speed = chosen_speed.unwrap_or(speed);
+                    in_turn = true;
+                }
+                ParseResult::Speed(tier) => {
+                    // The first settings in a file are those of the running turn.
+                    if !in_turn || chosen_speed.is_none() {
+                        speed = tier;
+                    }
+                    chosen_speed = Some(tier);
+                }
                 ParseResult::TurnContext { model, cwd } => {
                     if model.is_some() {
                         current_model = model;
@@ -606,7 +668,9 @@ impl CodexParser {
                     }
                     // Re-emission identity is scoped to one session.
                     prev_key = None;
+                    pending_record = None;
                 }
+                ParseResult::UsageRecord(usage) => pending_record = Some(usage),
                 ParseResult::TokenCount(data) => {
                     // Collapse byte-identical re-emissions before anything else.
                     // Identity is (total, last); a repeat of `last` with an
@@ -632,45 +696,26 @@ impl CodexParser {
                     }
 
                     // Compute delta: prefer last_token_usage, fallback to diff
-                    let (delta_input, delta_output, delta_cached) =
-                        if let Some(ref last) = data.last {
-                            (
-                                last.input_tokens,
-                                last.output_tokens,
-                                last.cached_input_tokens,
-                            )
-                        } else {
-                            (
-                                data.total
-                                    .input_tokens
-                                    .saturating_sub(prev_totals.input_tokens),
-                                data.total
-                                    .output_tokens
-                                    .saturating_sub(prev_totals.output_tokens),
-                                data.total
-                                    .cached_input_tokens
-                                    .saturating_sub(prev_totals.cached_input_tokens),
-                            )
-                        };
-
-                    let delta_reasoning = data.last.as_ref().map_or(
-                        data.total
-                            .reasoning_output_tokens
-                            .saturating_sub(prev_totals.reasoning_output_tokens),
-                        |l| l.reasoning_output_tokens,
-                    );
+                    let delta = data.last.unwrap_or_else(|| data.total.since(&prev_totals));
                     prev_totals = data.total.clone();
 
-                    if delta_input == 0 && delta_output == 0 && delta_cached == 0 {
+                    let usage = pending_record.take().unwrap_or_else(|| delta.clone());
+                    if usage.is_empty() {
                         continue;
                     }
 
-                    // Normalize: input_tokens = non-cached only (Claude convention)
-                    let non_cached_input = delta_input.saturating_sub(delta_cached);
+                    // Normalize: input_tokens = non-cached only (Claude convention).
+                    // Cache writes are part of the input, so they never add to it.
+                    let uncached = usage.input_tokens.saturating_sub(usage.cached_input_tokens);
+                    let cache_write = usage.cache_write_input_tokens.min(uncached);
 
                     // Snapshot identity (total + delta). `parse_and_dedup` scopes
                     // it to the fork tree's root session, so a fork's replay of
-                    // its parent's events collides with the originals.
+                    // its parent's events collides with the originals. A replay has
+                    // no usage records, so the key uses the event's own delta, unless
+                    // that is empty: such a replay is skipped above, and only the
+                    // record tells apart compactions of two forks at the same total.
+                    let key = if delta.is_empty() { &usage } else { &delta };
                     let dedup_key = format!(
                         "codex:{}:{}:{}:{}:{}:{}:{}:{}:{}",
                         data.total.input_tokens,
@@ -678,20 +723,23 @@ impl CodexParser {
                         data.total.output_tokens,
                         data.total.reasoning_output_tokens,
                         data.total.total_tokens,
-                        delta_input,
-                        delta_cached,
-                        delta_output,
-                        delta_reasoning
+                        key.input_tokens,
+                        key.cached_input_tokens,
+                        key.output_tokens,
+                        delta.reasoning_output_tokens
                     );
 
                     entries.push(UsageEntry {
-                        fast_speed,
+                        price_modifiers: PriceModifiers {
+                            speed,
+                            us_only: false,
+                        },
                         timestamp: data.timestamp,
                         model: current_model.clone(),
-                        input_tokens: non_cached_input,
-                        output_tokens: delta_output,
-                        cache_read_tokens: delta_cached,
-                        cache_creation_tokens: 0,
+                        input_tokens: uncached - cache_write,
+                        output_tokens: usage.output_tokens,
+                        cache_read_tokens: usage.cached_input_tokens,
+                        cache_creation_tokens: cache_write,
                         reasoning_tokens: 0,
                         cache_creation_5m_tokens: 0,
                         cache_creation_1h_tokens: 0,
@@ -1109,6 +1157,7 @@ mod tests {
 
     #[test]
     fn test_codex_fast_tier_transitions() {
+        use Speed::{Fast, Flex, Standard, Ultrafast};
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("session.jsonl");
         let mut lines = vec![];
@@ -1120,6 +1169,10 @@ mod tests {
             Some("future"),
             Some("priority"),
             None,
+            Some("flex"),
+            Some("ultrafast"),
+            Some("flex"),
+            Some("default"),
         ]
         .iter()
         .enumerate()
@@ -1134,12 +1187,98 @@ mod tests {
             .parse_file(&path)
             .unwrap();
         assert_eq!(
-            entries.iter().map(|e| e.fast_speed).collect::<Vec<_>>(),
-            vec![false, true, false, true, false, true, false]
+            entries
+                .iter()
+                .map(|e| e.price_modifiers.speed)
+                .collect::<Vec<_>>(),
+            vec![
+                Standard, Fast, Standard, Fast, Standard, Fast, Standard, Flex, Ultrafast, Flex,
+                Standard
+            ]
         );
         assert!(entries
             .iter()
             .all(|e| e.input_tokens == 100 && e.output_tokens == 10));
+    }
+
+    #[test]
+    fn test_codex_tier_chosen_during_a_turn_applies_from_the_next_turn() {
+        use serde_json::json;
+        use Speed::{Fast, Standard, Ultrafast};
+        let event = |payload: serde_json::Value| {
+            json!({"type":"event_msg", "timestamp":"2026-09-20T00:00:00Z", "payload":payload})
+                .to_string()
+        };
+        let turn = || event(json!({"type":"task_started"}));
+        let tier = |tier: &str| {
+            event(
+                json!({"type":"thread_settings_applied", "thread_settings":{"service_tier":tier}}),
+            )
+        };
+        let request = |n: u64| {
+            let usage = |n: u64| json!({"input_tokens":n * 100, "output_tokens":n * 10});
+            event(
+                json!({"type":"token_count", "info":{"total_token_usage":usage(n), "last_token_usage":usage(1)}}),
+            )
+        };
+        let speeds = |lines: &[String]| {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("session.jsonl");
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            let entries = CodexParser::with_data_dir(temp.path().into())
+                .parse_file(&path)
+                .unwrap();
+            entries
+                .iter()
+                .map(|e| e.price_modifiers.speed)
+                .collect::<Vec<_>>()
+        };
+
+        let changed_in_and_between_turns = [
+            turn(),
+            // A file's first settings are those of the turn already running.
+            tier("priority"),
+            request(1),
+            tier("default"),
+            tier("ultrafast"),
+            request(2),
+            // Compaction writes the settings again.
+            tier("ultrafast"),
+            request(3),
+            event(json!({"type":"task_complete"})),
+            turn(),
+            // Too late for this turn, even before its first request.
+            tier("default"),
+            request(4),
+            event(json!({"type":"turn_aborted"})),
+            tier("priority"),
+            turn(),
+            // The previous turn's snapshot, written once more.
+            request(4),
+            tier("default"),
+            request(5),
+            turn(),
+            request(6),
+        ];
+        assert_eq!(
+            speeds(&changed_in_and_between_turns),
+            [Fast, Fast, Fast, Ultrafast, Fast, Standard]
+        );
+
+        // Codex 0.152 to 0.162 wrote no settings when a session's first turn
+        // began, so a compaction can be the first to record that turn's tier.
+        let first_recorded_after_a_request = [
+            turn(),
+            request(1),
+            tier("ultrafast"),
+            request(2),
+            turn(),
+            request(3),
+        ];
+        assert_eq!(
+            speeds(&first_recorded_after_a_request),
+            [Standard, Ultrafast, Ultrafast]
+        );
     }
 
     #[test]
@@ -1174,8 +1313,77 @@ mod tests {
                 .parse_file(&path)
                 .unwrap();
             assert_eq!(entries.len(), 1, "{payload}");
-            assert!(!entries[0].fast_speed, "{payload}");
+            assert_eq!(
+                entries[0].price_modifiers.speed,
+                Speed::Standard,
+                "{payload}"
+            );
         }
+    }
+
+    /// (input, cached input, cache write, output)
+    type CacheUsage = (u64, u64, u64, u64);
+
+    fn cache_usage_json((i, c, w, o): CacheUsage) -> serde_json::Value {
+        serde_json::json!({"input_tokens":i, "cached_input_tokens":c, "cache_write_input_tokens":w, "output_tokens":o, "reasoning_output_tokens":0, "total_tokens":i + o})
+    }
+
+    fn cache_usage_line(total: CacheUsage, last: Option<CacheUsage>) -> String {
+        serde_json::json!({"type":"event_msg", "timestamp":"2026-09-20T00:00:01Z", "payload":{"type":"token_count", "info":{"total_token_usage":cache_usage_json(total), "last_token_usage":last.map(cache_usage_json)}}}).to_string()
+    }
+
+    /// (input, cache read, cache write, output, total)
+    fn token_split(entry: &UsageEntry) -> (u64, u64, u64, u64, u64) {
+        (
+            entry.input_tokens,
+            entry.cache_read_tokens,
+            entry.cache_creation_tokens,
+            entry.output_tokens,
+            entry.total_tokens(),
+        )
+    }
+
+    #[test]
+    fn test_codex_cache_writes_are_split_from_input() {
+        let turn = (1_000, 600, 300, 50);
+        let entries = parse_dir(&[("s.jsonl", cache_usage_line(turn, Some(turn)))]);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(token_split(&entries[0]), (100, 600, 300, 50, 1_050));
+        // Fork dedup compares this key across files, so cache writes stay out of it.
+        assert_eq!(
+            entries[0].request_id.as_deref(),
+            Some("codex:1000:600:50:0:1050:1000:600:50:0")
+        );
+    }
+
+    #[test]
+    fn test_codex_cache_writes_never_exceed_the_uncached_input() {
+        let turn = (1_000, 800, 600, 50);
+        let entries = parse_dir(&[("s.jsonl", cache_usage_line(turn, Some(turn)))]);
+
+        assert_eq!(token_split(&entries[0]), (0, 800, 200, 50, 1_050));
+    }
+
+    #[test]
+    fn test_codex_cache_writes_are_split_from_cumulative_totals() {
+        let rollout = [
+            cache_usage_line((1_000, 600, 300, 50), None),
+            cache_usage_line((2_500, 1_600, 700, 90), None),
+        ]
+        .join("\n");
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s.jsonl");
+        std::fs::write(&path, rollout).unwrap();
+
+        let entries = CodexParser::with_data_dir(temp.path().into())
+            .parse_file(&path)
+            .unwrap();
+
+        assert_eq!(
+            entries.iter().map(token_split).collect::<Vec<_>>(),
+            [(100, 600, 300, 50, 1_050), (100, 1_000, 400, 40, 1_540)]
+        );
     }
 
     fn fixture_path(name: &str) -> PathBuf {
@@ -1616,12 +1824,12 @@ mod tests {
 
     /// Tiers we know how to price. A tier outside this set bills at Standard,
     /// so silent vocabulary growth upstream is an undercount, not an error.
-    const KNOWN_SERVICE_TIERS: [&str; 3] = ["default", "priority", "fast"];
+    const KNOWN_SERVICE_TIERS: [&str; 5] = ["default", "priority", "fast", "flex", "ultrafast"];
 
-    /// Fast pricing rests on one field the parser does not own. This asserts
+    /// Tier pricing rests on one field the parser does not own. This asserts
     /// where it lives and what it may say, so a rename, a move out of
     /// `thread_settings`, or a new tier id fails loudly instead of quietly
-    /// pricing every Fast request at Standard.
+    /// pricing every tiered request at Standard.
     fn assert_service_tier_shape_known(path: &Path) {
         let file = File::open(path).unwrap();
         for (i, line) in BufReader::new(file)
@@ -1658,8 +1866,8 @@ mod tests {
                 .is_some_and(|t| KNOWN_SERVICE_TIERS.contains(&t));
             assert!(
                 known,
-                "Codex service_tier drifted to {tier} at {}:{} — decide whether it bills at a Fast \
-                 rate, then add it to KNOWN_SERVICE_TIERS (and to parse_line if it does).",
+                "Codex service_tier drifted to {tier} at {}:{} — decide what rate it bills at, \
+                 then add it to KNOWN_SERVICE_TIERS (and to parse_line if it is not Standard).",
                 path.display(),
                 i + 1
             );
@@ -1672,5 +1880,133 @@ mod tests {
         for path in recent_local_sessions(5) {
             assert_service_tier_shape_known(&path);
         }
+    }
+
+    // ---- token_usage_record ----
+
+    fn usage_json((input, cached, output): Usage) -> String {
+        format!(
+            r#"{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output},"reasoning_output_tokens":0,"total_tokens":{}}}"#,
+            input + output
+        )
+    }
+
+    fn record(usage: Usage) -> String {
+        format!(
+            r#"{{"timestamp":"2026-10-21T10:00:00Z","type":"token_usage_record","payload":{{"response_id":"r","usage":{}}}}}"#,
+            usage_json(usage)
+        )
+    }
+
+    fn count(total: Usage, last: Usage) -> String {
+        usage_line("2026-10-21T10:00:01Z", total, last)
+    }
+
+    /// Parse one rollout and return each entry as `(non-cached, cached, output)`.
+    fn parse_usage(lines: &[String]) -> Vec<Usage> {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rollout.jsonl");
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        CodexParser::new()
+            .parse_file(&path)
+            .unwrap()
+            .iter()
+            .map(|e| (e.input_tokens, e.cache_read_tokens, e.output_tokens))
+            .collect()
+    }
+
+    #[test]
+    fn test_compaction_request_is_counted_from_its_usage_record() {
+        // The token_count after a compaction reports no usage and an unmoved total.
+        let entries = parse_usage(&[
+            record((100, 40, 10)),
+            count((100, 40, 10), (100, 40, 10)),
+            record((500, 200, 30)),
+            r#"{"timestamp":"2026-10-21T10:00:00Z","type":"compacted","payload":{"message":""}}"#
+                .to_string(),
+            count((100, 40, 10), (0, 0, 0)),
+        ]);
+        assert_eq!(entries, [(60, 40, 10), (300, 200, 30)]);
+    }
+
+    #[test]
+    fn test_usage_record_overrides_a_stale_last_usage() {
+        // A cut-off response advances `total` but repeats the previous `last`.
+        let entries = parse_usage(&[
+            record((100, 40, 10)),
+            count((100, 40, 10), (100, 40, 10)),
+            record((300, 100, 128)),
+            count((400, 140, 138), (100, 40, 10)),
+        ]);
+        assert_eq!(entries, [(60, 40, 10), (200, 100, 128)]);
+    }
+
+    #[test]
+    fn test_usage_record_is_not_spent_on_a_reemitted_token_count() {
+        let first = count((100, 40, 10), (100, 40, 10));
+        let entries = parse_usage(&[
+            record((100, 40, 10)),
+            first.clone(),
+            record((50, 0, 5)),
+            first,
+            count((150, 40, 15), (50, 0, 5)),
+        ]);
+        assert_eq!(entries, [(60, 40, 10), (50, 0, 5)]);
+    }
+
+    #[test]
+    fn test_fork_replay_without_records_still_deduplicates() {
+        // A fork replays token_count events but not the usage records.
+        let meta = |id: &str, parent: &str| {
+            format!(
+                r#"{{"timestamp":"2026-10-21T10:00:00Z","type":"session_meta","payload":{{"id":"{id}"{parent}}}}}"#
+            )
+        };
+        let counts = [
+            count((100, 40, 10), (100, 40, 10)),
+            count((400, 140, 138), (100, 40, 10)),
+            count((400, 140, 138), (0, 0, 0)),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let parent = [
+            meta("p", ""),
+            record((100, 40, 10)),
+            counts[0].clone(),
+            record((300, 100, 128)),
+            counts[1].clone(),
+            record((500, 200, 30)),
+            counts[2].clone(),
+        ];
+        let mut fork = vec![meta("f", r#","forked_from_id":"p""#)];
+        fork.extend(counts.map(|c| c.replace("2026-10-21", "2026-10-22")));
+        std::fs::write(temp.path().join("p.jsonl"), parent.join("\n")).unwrap();
+        std::fs::write(temp.path().join("f.jsonl"), fork.join("\n")).unwrap();
+
+        let entries = CodexParser::with_data_dir(temp.path().to_path_buf())
+            .parse_all()
+            .unwrap();
+        let total: u64 = entries.iter().map(UsageEntry::total_tokens).sum();
+        assert_eq!((entries.len(), total), (3, 110 + 428 + 530));
+    }
+
+    #[test]
+    fn test_compactions_in_sibling_forks_are_both_counted() {
+        // Both forks compact right after the replay, so their token_counts are
+        // identical and only the usage records differ.
+        let temp = tempfile::tempdir().unwrap();
+        for (id, compaction) in [("a", (500, 0, 30)), ("b", (600, 0, 40))] {
+            let rollout = [
+                meta_line("2026-10-22T10:00:00Z", id, Some("p")),
+                count((100, 40, 10), (100, 40, 10)),
+                record(compaction),
+                count((100, 40, 10), (0, 0, 0)),
+            ];
+            std::fs::write(temp.path().join(format!("{id}.jsonl")), rollout.join("\n")).unwrap();
+        }
+        let entries = CodexParser::with_data_dir(temp.path().to_path_buf())
+            .parse_all()
+            .unwrap();
+        let total: u64 = entries.iter().map(UsageEntry::total_tokens).sum();
+        assert_eq!((entries.len(), total), (3, 110 + 530 + 640));
     }
 }

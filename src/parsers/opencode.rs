@@ -267,7 +267,7 @@ fn to_usage_entry(id: String, session_id: String, msg: OpenCodeMessageData) -> O
     };
 
     Some(UsageEntry {
-        fast_speed: false,
+        price_modifiers: Default::default(),
         timestamp,
         model: msg
             .model_id

@@ -411,7 +411,7 @@ impl ClineParser {
             }
 
             entries.push(UsageEntry {
-                fast_speed: false,
+                price_modifiers: Default::default(),
                 timestamp,
                 model,
                 input_tokens: mapped.input_tokens,

@@ -92,9 +92,9 @@ brew install toktrack
 | Claude Code | `~/.claude/projects/` |
 | GitHub Copilot CLI | `~/.copilot/session-state/*/events.jsonl` |
 | Codex CLI | `~/.codex/sessions/` |
-| Gemini CLI | `~/.gemini/tmp/*/chats/` |
-| Qwen Code | `~/.qwen/tmp/*/chats/` |
-| OpenCode | `~/.local/share/opencode/storage/message/` |
+| Gemini CLI | `~/.gemini/tmp/*/chats/`, `~/.cache/.gemini/tmp/*/chats/` |
+| Qwen Code | `~/.qwen/projects/*/chats/`, `~/.qwen/projects/*/subagents/` |
+| OpenCode | `~/.local/share/opencode/opencode.db` |
 | PI Agent | `~/.pi/agent/sessions/` |
 | Antigravity | `~/.gemini/antigravity*/conversations/*.db` |
 | Grok CLI | `~/.grok/sessions/*/*/updates.jsonl` |
