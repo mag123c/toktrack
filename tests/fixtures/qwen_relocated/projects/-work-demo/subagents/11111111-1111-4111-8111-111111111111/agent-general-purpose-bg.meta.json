@@ -1,0 +1,15 @@
+{
+  "agentId": "general-purpose-bg",
+  "agentType": "general-purpose",
+  "description": "task",
+  "parentSessionId": "11111111-1111-4111-8111-111111111111",
+  "parentAgentId": null,
+  "createdAt": "2026-12-20T10:01:00.000Z",
+  "status": "completed",
+  "isBackgrounded": true,
+  "persistedCliFlags": {
+    "approvalMode": "default",
+    "model": "qwen-flags-model"
+  },
+  "model": "qwen-meta-model"
+}
