@@ -26,6 +26,16 @@
 //! stays empty: with a session id in the dedup hash, every copy would count
 //! again. Entry ids are short, but the hash then also covers model and tokens.
 //!
+//! `/tan` forks into `<session>/<name>.jsonl` and sets the copied costs to zero,
+//! so of several copies the one with the highest cost is kept.
+//!
+//! # Imported sessions
+//!
+//! `omp --from-claude` and `--from-agy` convert another tool's session, with
+//! its token counts, into a new omp session. That usage is already counted from
+//! the original logs, so entries with an importer's id prefix are skipped.
+//! Codex imports carry no usage.
+//!
 //! # Token nesting
 //!
 //! `usage.output` **includes** `reasoningTokens`: `totalTokens` equals
@@ -34,6 +44,8 @@
 use crate::types::{Result, ToktrackError, UsageEntry};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -45,6 +57,10 @@ use super::CLIParser;
 const SKIPPED_DIRS: [&str; 2] = ["local", "node_modules"];
 /// Prefix of the directories `omp gc --compress` puts temporary copies in.
 const SCRATCH_DIR_PREFIX: &str = ".omp-gc-compress-";
+/// Prefixes of the entry ids omp gives to messages imported from Claude Code
+/// and Antigravity. Its own ids are hexadecimal. The `foreign_session_import`
+/// line can't be used instead: a rewind into the imported part drops it.
+const IMPORTED_ID_PREFIXES: [&str; 2] = ["claude-", "agy-"];
 
 /// One line of a session file. `message` lines nest the call, `model_usage`
 /// lines carry the same fields at the top level.
@@ -232,6 +248,12 @@ fn usage_entry(line: OmpLine, project: Option<&str>) -> Option<UsageEntry> {
     };
     // Without an id, copies in forks could not be told apart from new calls.
     let id = line.id.filter(|id| !id.is_empty())?;
+    if IMPORTED_ID_PREFIXES
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+    {
+        return None;
+    }
     let timestamp = DateTime::parse_from_rfc3339(line.timestamp?).ok()?;
 
     let cost = usage.cost.and_then(|cost| cost.total);
@@ -285,6 +307,12 @@ impl CLIParser for OmpParser {
         "**/*.jsonl"
     }
 
+    /// `omp gc --apply` archives sessions idle for 30 days by default, but keeps
+    /// the newest ones, so an older day can be left with part of its sessions.
+    fn log_retention_days(&self) -> Option<i64> {
+        Some(30)
+    }
+
     fn collect_files(&self) -> Vec<PathBuf> {
         let mut files = session_files(self.data_dir.clone());
         for (profiles, sessions) in &self.profiles {
@@ -314,6 +342,29 @@ impl CLIParser for OmpParser {
         }
 
         Ok(entries)
+    }
+
+    /// Keep the copy with the highest cost, in the first copy's place: `/tan`
+    /// writes zero-cost copies to a path that sorts before the original's.
+    fn dedup(&self, entries: Vec<UsageEntry>) -> Vec<UsageEntry> {
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut deduped: Vec<UsageEntry> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry.dedup_hash().map(|hash| index.entry(hash)) {
+                Some(Entry::Occupied(slot)) => {
+                    let kept = &mut deduped[*slot.get()];
+                    if entry.cost_usd.unwrap_or(0.0) > kept.cost_usd.unwrap_or(0.0) {
+                        *kept = entry;
+                    }
+                }
+                Some(Entry::Vacant(slot)) => {
+                    slot.insert(deduped.len());
+                    deduped.push(entry);
+                }
+                None => deduped.push(entry),
+            }
+        }
+        deduped
     }
 }
 
@@ -408,6 +459,52 @@ mod tests {
             ids(&all),
             ["a0000002", "a0000003", "c0000001", "d0000001", "a0000007", "b0000001"]
         );
+    }
+
+    fn call(id: &str, cost: f64) -> String {
+        format!(
+            r#"{{"type":"message","id":"{id}","timestamp":"2026-12-01T09:00:00Z","message":{{"role":"assistant","model":"m","usage":{{"input":10,"output":5,"cost":{{"total":{cost}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn test_tan_copy_does_not_hide_the_cost_of_its_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("project/session.jsonl");
+        let tan = temp.path().join("project/session/Tan.jsonl");
+        fs::create_dir_all(tan.parent().unwrap()).unwrap();
+        fs::write(&parent, [call("a1", 4.0), call("a2", 2.0)].join("\n")).unwrap();
+        // The copied calls cost nothing here; the clone's own call does.
+        let copied = [call("a1", 0.0), call("a2", 0.0), call("b1", 0.25)];
+        fs::write(&tan, copied.join("\n")).unwrap();
+
+        let parser = OmpParser::with_data_dir(temp.path().to_path_buf());
+        assert_eq!(parser.collect_files(), [tan, parent]);
+        let entries = parser.parse_all().unwrap();
+        let costs: Vec<_> = entries.iter().map(|e| e.cost_usd.unwrap()).collect();
+        assert_eq!(ids(&entries), ["a1", "a2", "b1"]);
+        assert_eq!(costs, [4.0, 2.0, 0.25]);
+    }
+
+    #[test]
+    fn test_skips_messages_imported_from_other_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        // Without the `foreign_session_import` line, as after a rewind.
+        let lines = [
+            call(
+                "claude-0b8f7f0e-0000-4000-8000-000000000001-assistant-1",
+                0.0,
+            ),
+            call("agy-1a", 0.0),
+            call("c1a0de42", 0.5),
+        ];
+        fs::write(&path, lines.join("\n")).unwrap();
+
+        let entries = OmpParser::with_data_dir(temp.path().to_path_buf())
+            .parse_all()
+            .unwrap();
+        assert_eq!(ids(&entries), ["c1a0de42"]);
     }
 
     #[test]

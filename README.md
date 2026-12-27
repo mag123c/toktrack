@@ -341,6 +341,7 @@ Custom pricing can be set in `~/.toktrack/pricing.toml`. Enter every rate in US 
 | Gemini CLI | **30 days** | `sessionRetention` (default: 30d) |
 | Qwen Code | **30 days** (subagent transcripts) | `cleanupPeriodDays` (default: 30) |
 | Codex CLI | Unlimited | size-cap only (`max_bytes`) |
+| omp | Unlimited | `omp gc --apply` archives sessions idle for `gc.coldArchiveAfterDays` (default: 30) |
 
 ### toktrack Cache Structure
 
@@ -360,7 +361,7 @@ Custom pricing can be set in `~/.toktrack/pricing.toml`. Enter every rate in US 
 └── pricing.json                 # LiteLLM pricing (1h TTL)
 ```
 
-Past dates in each `*_daily.json` are kept after the CLI deletes its session files. A normal run recomputes only the days since the previous run; an update that improves counting recomputes every day whose session files still exist. Claude Code and Gemini CLI delete session files after 30 days by default, Qwen Code does the same with subagent transcripts, and Codex session files may be removed to free disk space. For these four, days that old are never replaced by a smaller recount, so your cost history stays in the cache.
+Past dates in each `*_daily.json` are kept after the CLI deletes its session files. A normal run recomputes only the days since the previous run; an update that improves counting recomputes every day whose session files still exist. Claude Code and Gemini CLI delete session files after 30 days by default, Qwen Code does the same with subagent transcripts, `omp gc --apply` archives sessions idle that long, and Codex session files may be removed to free disk space. For these five, days that old are never replaced by a smaller recount, so your cost history stays in the cache.
 
 ### See Exactly What's Preserved
 
