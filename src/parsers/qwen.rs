@@ -183,7 +183,7 @@ impl QwenParser {
             };
 
             entries.push(UsageEntry {
-                fast_speed: false,
+                price_modifiers: Default::default(),
                 timestamp,
                 model: parsed.model.map(String::from).or_else(|| {
                     sidecar_model
