@@ -14,7 +14,7 @@
 
 **The token & cost tracker that never loses your history.** Most tools re-read your CLI's session files on every run — so when Claude Code deletes them after 30 days, your cost history goes with them. toktrack keeps a **persistent cache**, so your history survives.
 
-Track usage across **all your AI coding CLIs** — Claude Code, GitHub Copilot CLI, Codex CLI, Gemini CLI, Qwen Code, OpenCode, PI Agent, Antigravity, Grok CLI, and Cline — in one dashboard. Built in Rust, so it stays fast even on huge histories (simd-json + rayon).
+Track usage across **all your AI coding CLIs** — Claude Code, GitHub Copilot CLI, Codex CLI, Gemini CLI, Qwen Code, OpenCode, PI Agent, Antigravity, Grok CLI, Cline, and omp — in one dashboard. Built in Rust, so it stays fast even on huge histories (simd-json + rayon).
 
 ![toktrack overview](assets/demo.gif)
 
@@ -64,13 +64,13 @@ In December, Overview shows a preview once if you have local usage this year. Pr
 | Problem | Solution |
 |---------|----------|
 | 🗑️ **Claude Code deletes data after 30 days** — your cost history disappears | 💾 **Persistent cache** — history survives even after the CLI deletes its files |
-| 📊 **No unified view** — each CLI keeps its own separate data | 🎯 **One dashboard** — Claude Code, Copilot, Codex, Gemini, Qwen, OpenCode, PI Agent, Grok, Cline in one place |
+| 📊 **No unified view** — each CLI keeps its own separate data | 🎯 **One dashboard** — Claude Code, Copilot, Codex, Gemini, Qwen, OpenCode, PI Agent, Grok, Cline, omp in one place |
 | 🐌 **Re-scanning big histories is slow** | ⚡ **Cached queries in ~0.04s** — instant on every run |
 
 ## Features
 
 - **Data Preservation** — Persistent cache keeps your cost history even after a CLI deletes its own session files
-- **Multi-CLI Support** — Claude Code, GitHub Copilot CLI, Codex CLI, Gemini CLI, Qwen Code, OpenCode, PI Agent, Antigravity, Grok CLI, Cline in one place
+- **Multi-CLI Support** — Claude Code, GitHub Copilot CLI, Codex CLI, Gemini CLI, Qwen Code, OpenCode, PI Agent, Antigravity, Grok CLI, Cline, omp in one place
 - **TUI Dashboard** — 5 tabs (Overview, Stats, Models, Projects, Audit) with daily/weekly/monthly views
 - **Per-Project Breakdown** — the Projects tab shows token & cost usage per project (the session working directory), for CLIs that record one. Drill into any project for its day-by-day, per-model breakdown. Usage from CLIs that don't record a project is grouped under `(no project)`. Press `*` on a project to star it as a root folder: every project under it folds into its row (saved to `~/.toktrack/config.toml` as `project_roots`). Sessions in a git worktree fold into the root of their main repository, even after the worktree is deleted (links are kept in `~/.toktrack/cache/worktree_links.json`). Worktrees are matched through their `.git` link, so this works for any tool. The one tool-specific exception: a T3 Code worktree (`~/.t3/worktrees/<repo>/…`) deleted before toktrack saw it folds into the starred root named `<repo>`, unless another project with that folder name exists outside it. Project details are cached, so they survive past the CLI's 30-day deletion
 - **CLI Commands** — `daily`, `weekly`, `monthly`, `stats` with JSON output support
@@ -257,11 +257,12 @@ existing snapshot/cache for that remote.
 | Antigravity | ✅ | `~/.gemini/antigravity*/conversations/*.db` |
 | Grok CLI | ✅ | `~/.grok/sessions/*/*/updates.jsonl` |
 | Cline | ✅ | `~/.cline/data/sessions/*/*.messages.json` |
+| [omp](https://github.com/can1357/oh-my-pi) | ✅ | `~/.omp/agent/sessions/`, `~/.omp/profiles/*/agent/sessions/` |
 
 > Costs from sources that don't record their own price (Gemini, Qwen, Codex, Antigravity, GitHub Copilot, and modern Claude logs)
 > are computed from [LiteLLM](https://github.com/BerriAI/litellm) API list-price estimates and shown with a `~` marker
 > (estimated). For GitHub Copilot CLI, the displayed value is the API-equivalent cost rather than your actual subscription/credit spend.
-> Sources that do record their own cost (Grok CLI, Cline, OpenCode, PI Agent, and older Claude logs) have it
+> Sources that do record their own cost (Grok CLI, Cline, OpenCode, PI Agent, omp, and older Claude logs) have it
 > used verbatim rather than estimated. The `~` marker is per source, not per entry: if any one entry in
 > a source lacks an upstream cost, the whole source is marked estimated. A Grok turn that reports no
 > cost of its own is estimated from the pricing table's Grok rates.
@@ -306,6 +307,7 @@ Each source's data directory can be overridden (matching the upstream CLI's own 
 | `PI_CODING_AGENT_SESSION_DIR` (then `PI_AGENT_DIR`) | PI Agent | `~/.pi/agent/sessions` |
 | `GROK_HOME` | Grok CLI | `~/.grok` (+ `/sessions`) |
 | `CLINE_SESSION_DATA_DIR` (then `CLINE_DATA_DIR`, `CLINE_DIR`) | Cline | `~/.cline/data/sessions` (`CLINE_DATA_DIR` + `/sessions`, `CLINE_DIR` + `/data/sessions`) |
+| `PI_CONFIG_DIR` / `XDG_DATA_HOME` | omp | `~/.omp` (`PI_CONFIG_DIR` replaces `.omp`; `$XDG_DATA_HOME/omp/sessions` if `$XDG_DATA_HOME/omp` exists, not on Windows) |
 
 ```bash
 export CLAUDE_CONFIG_DIR="/path/to/.claude"
@@ -339,6 +341,7 @@ Custom pricing can be set in `~/.toktrack/pricing.toml`. Enter every rate in US 
 | Gemini CLI | **30 days** | `sessionRetention` (default: 30d) |
 | Qwen Code | **30 days** (subagent transcripts) | `cleanupPeriodDays` (default: 30) |
 | Codex CLI | Unlimited | size-cap only (`max_bytes`) |
+| omp | Unlimited | `omp gc --apply` archives sessions idle for `gc.coldArchiveAfterDays` (default: 30) |
 
 ### toktrack Cache Structure
 
@@ -358,7 +361,7 @@ Custom pricing can be set in `~/.toktrack/pricing.toml`. Enter every rate in US 
 └── pricing.json                 # LiteLLM pricing (1h TTL)
 ```
 
-Past dates in each `*_daily.json` are kept after the CLI deletes its session files. A normal run recomputes only the days since the previous run; an update that improves counting recomputes every day whose session files still exist. Claude Code and Gemini CLI delete session files after 30 days by default, Qwen Code does the same with subagent transcripts, and Codex session files may be removed to free disk space. For these four, days that old are never replaced by a smaller recount, so your cost history stays in the cache.
+Past dates in each `*_daily.json` are kept after the CLI deletes its session files. A normal run recomputes only the days since the previous run; an update that improves counting recomputes every day whose session files still exist. Claude Code and Gemini CLI delete session files after 30 days by default, Qwen Code does the same with subagent transcripts, `omp gc --apply` archives sessions idle that long, and Codex session files may be removed to free disk space. For these five, days that old are never replaced by a smaller recount, so your cost history stays in the cache.
 
 ### See Exactly What's Preserved
 

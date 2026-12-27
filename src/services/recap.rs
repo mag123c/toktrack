@@ -136,6 +136,7 @@ pub(crate) fn is_local_source(source: &str) -> bool {
             | "antigravity"
             | "grok"
             | "cline"
+            | "omp"
     )
 }
 

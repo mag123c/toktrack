@@ -4,7 +4,7 @@ const { derive, formatTokens, formatCost } = require('./metrics.cjs');
 
 const KNOWN_TOOLS = new Set([
   'claude-code', 'codex', 'gemini', 'qwen', 'opencode',
-  'antigravity', 'pi-agent', 'copilot', 'grok', 'cline',
+  'antigravity', 'pi-agent', 'copilot', 'grok', 'cline', 'omp',
 ]);
 const CALL_TO_ACTION = "What's your #1? #toktrack\nnpx toktrack@latest recap";
 

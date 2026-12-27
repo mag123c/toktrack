@@ -1293,7 +1293,8 @@ mod tests {
                 ("claude-code", 30),
                 ("codex", 30),
                 ("gemini", 30),
-                ("qwen", 30)
+                ("qwen", 30),
+                ("omp", 30)
             ]
         );
     }

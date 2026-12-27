@@ -9,6 +9,7 @@ const TOOL_NAMES = {
   copilot: 'Copilot',
   grok: 'Grok',
   cline: 'Cline',
+  omp: 'omp',
 };
 
 const iso = date => date.toISOString().slice(0, 10);
