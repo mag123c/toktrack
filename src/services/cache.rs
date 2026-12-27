@@ -77,8 +77,12 @@ fn normalize_model_keys(models: HashMap<String, ModelUsage>) -> HashMap<String, 
 /// subagents inheriting their parent session's. v23 re-dates Antigravity
 /// (agy 1.5.12+) generations from their steps instead of the DB mtime. v24
 /// backfills Codex rollouts compressed to `.jsonl.zst`. v25 deduplicates Codex
-/// fork replays across rollout files.
-const CACHE_VERSION: u32 = 25;
+/// fork replays across rollout files. v26 counts model calls logged outside
+/// normal messages (Codex usage records, Pi compaction and summaries,
+/// Antigravity checkpoints), counts history copied by Pi forks once, keeps the
+/// fullest copy of a Claude Code response (#320) and recounts days priced before
+/// dotted model names matched their own price (#321).
+const CACHE_VERSION: u32 = 26;
 
 /// Margin subtracted from `updated_at` before taking its local date.
 /// `updated_at` is stamped when the cache is saved, after parsing, so a run that
