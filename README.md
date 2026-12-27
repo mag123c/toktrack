@@ -264,9 +264,9 @@ existing snapshot/cache for that remote.
 > Sources that do record their own cost (Grok CLI, Cline, OpenCode, PI Agent, and older Claude logs) have it
 > used verbatim rather than estimated. The `~` marker is per source, not per entry: if any one entry in
 > a source lacks an upstream cost, the whole source is marked estimated. A Grok turn that reports no
-> cost of its own falls back to the pricing table, which has no bare `grok-4.6` key, so it contributes
-> $0 to the totals.
+> cost of its own is estimated from the pricing table's Grok rates.
 > Pricing works offline via a bundled snapshot when the network is unavailable.
+> Most models that LiteLLM has removed from its list are still priced at their last published rates.
 > 1h ephemeral cache writes are billed at their own higher rate, and Claude Code requests made in
 > fast mode (`/fast`) are billed at the provider's fast multiplier. A model LiteLLM has no price for
 > shows `?` instead of a cost, so a $0 row is never mistaken for free usage.
