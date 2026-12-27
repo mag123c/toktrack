@@ -9,8 +9,14 @@
 //! in a file — including those on abandoned branches.
 //!
 //! The `/fork` command produces a new session file that copies its parent's
-//! history; the duplicated entries share their original `message_id`s and
-//! are deduplicated by `ParserRegistry::parse_and_dedup` (see `mod.rs`).
+//! history. The copies keep their entry id and timestamp but get a new session
+//! id, so entries are deduplicated by id and timestamp.
+//!
+//! # Usage outside assistant messages
+//!
+//! `compaction`, `branch_summary` and `usage` lines (e.g. cache warming) carry
+//! their own top-level `usage`, and a `toolResult` message may carry one too.
+//! Pi adds all of them to its session totals. Only `usage` lines name a model.
 
 use crate::types::{Result, ToktrackError, UsageEntry};
 use chrono::{DateTime, TimeZone, Utc};
@@ -29,6 +35,10 @@ struct PiAgentLine<'a> {
     id: Option<&'a str>,
     timestamp: Option<&'a str>,
     message: Option<PiAgentMessage<'a>>,
+    /// Set, with `usage`, on lines that record a model call without a message.
+    model: Option<&'a str>,
+    provider: Option<&'a str>,
+    usage: Option<PiAgentUsage>,
     /// Working directory of the session (present on the leading `session` line)
     /// — used as the project identifier. Verified against live PI Agent v3
     /// session files (top-level `"cwd"` on the `session` line).
@@ -72,10 +82,7 @@ struct PiAgentEvent {
 
 enum ParseResult {
     Skip,
-    Session {
-        id: Option<String>,
-        cwd: Option<String>,
-    },
+    Session { cwd: Option<String> },
     Usage(PiAgentEvent),
 }
 
@@ -121,18 +128,11 @@ impl PiAgentParser {
             Err(_) => return ParseResult::Skip,
         };
 
-        match line_data.line_type {
+        let (model, provider, usage) = match line_data.line_type {
             "session" => {
-                // Capture the session id (used as request_id) and the cwd (used
-                // as the project). Emit even if id is absent so the project still
-                // gets recorded for this file's entries.
-                if line_data.id.is_none() && line_data.cwd.is_none() {
-                    return ParseResult::Skip;
-                }
-                ParseResult::Session {
-                    id: line_data.id.map(String::from),
+                return ParseResult::Session {
                     cwd: line_data.cwd.map(String::from),
-                }
+                };
             }
             "message" => {
                 let message = match line_data.message {
@@ -140,30 +140,30 @@ impl PiAgentParser {
                     None => return ParseResult::Skip,
                 };
 
-                let usage = match message.usage {
-                    Some(usage) => usage,
-                    None => return ParseResult::Skip,
-                };
-
-                if message.role != Some("assistant") {
+                if !matches!(message.role, Some("assistant" | "toolResult")) {
                     return ParseResult::Skip;
                 }
 
-                let timestamp = match line_data.timestamp.and_then(parse_timestamp) {
-                    Some(ts) => ts,
-                    None => return ParseResult::Skip,
-                };
-
-                ParseResult::Usage(PiAgentEvent {
-                    timestamp,
-                    message_id: line_data.id.map(String::from),
-                    model: message.model.map(String::from),
-                    provider: message.provider.map(String::from),
-                    usage,
-                })
+                (message.model, message.provider, message.usage)
             }
-            _ => ParseResult::Skip,
-        }
+            "compaction" | "branch_summary" | "usage" => {
+                (line_data.model, line_data.provider, line_data.usage)
+            }
+            _ => return ParseResult::Skip,
+        };
+
+        let (Some(usage), Some(timestamp)) = (usage, line_data.timestamp.and_then(parse_timestamp))
+        else {
+            return ParseResult::Skip;
+        };
+
+        ParseResult::Usage(PiAgentEvent {
+            timestamp,
+            message_id: line_data.id.map(String::from),
+            model: model.map(String::from),
+            provider: provider.map(String::from),
+            usage,
+        })
     }
 }
 
@@ -201,7 +201,6 @@ impl CLIParser for PiAgentParser {
         let file = File::open(path).map_err(ToktrackError::Io)?;
         let reader = BufReader::new(file);
         let mut entries = Vec::new();
-        let mut current_session: Option<String> = None;
         let mut current_project: Option<String> = None;
 
         for line_result in reader.lines() {
@@ -213,10 +212,7 @@ impl CLIParser for PiAgentParser {
             let mut line_bytes = line.into_bytes();
             match self.parse_line(&mut line_bytes) {
                 ParseResult::Skip => {}
-                ParseResult::Session { id, cwd } => {
-                    if id.is_some() {
-                        current_session = id;
-                    }
+                ParseResult::Session { cwd } => {
                     if cwd.is_some() {
                         current_project = cwd;
                     }
@@ -238,7 +234,7 @@ impl CLIParser for PiAgentParser {
                         reported_total_tokens: None,
                         cost_usd: event.usage.cost.and_then(|c| c.total),
                         message_id: event.message_id,
-                        request_id: current_session.clone(),
+                        request_id: Some(event.timestamp.to_rfc3339()),
                         source: Some("pi-agent".into()),
                         provider: event.provider,
                         project: current_project.clone(),
@@ -289,7 +285,7 @@ mod tests {
         assert_eq!(entry.message_id, Some("9687b1d5".to_string()));
         assert_eq!(
             entry.request_id,
-            Some("00000000-0000-0000-0000-000000000001".to_string())
+            Some("2026-03-02T09:05:46.893+00:00".to_string())
         );
         assert_eq!(entry.cost_usd, Some(0.004788));
     }
@@ -368,5 +364,85 @@ mod tests {
         assert!(parse_timestamp("2026-02-20T10:00:00Z").is_some());
         assert!(parse_timestamp("1708425600000").is_some());
         assert!(parse_timestamp("invalid").is_none());
+    }
+
+    #[test]
+    fn test_counts_usage_logged_outside_assistant_messages() {
+        let ts = r#""timestamp":"2026-12-12T23:49:30.669Z""#;
+        let usage = |input: u64| {
+            format!(
+                r#""usage":{{"input":{input},"output":2,"cacheRead":3,"cacheWrite":4,"cost":{{"total":0.5}}}}"#
+            )
+        };
+        let lines = [
+            r#"{"type":"session","id":"s","cwd":"/p"}"#.to_string(),
+            format!(
+                r#"{{"type":"compaction","id":"a",{ts},"summary":"x",{}}}"#,
+                usage(10)
+            ),
+            format!(r#"{{"type":"branch_summary","id":"b",{ts},{}}}"#, usage(20)),
+            format!(
+                r#"{{"type":"usage","id":"c",{ts},"provider":"anthropic","model":"claude-opus-4-5",{}}}"#,
+                usage(30)
+            ),
+            format!(
+                r#"{{"type":"message","id":"d",{ts},"message":{{"role":"toolResult",{}}}}}"#,
+                usage(40)
+            ),
+            // No usage recorded: nothing to count.
+            format!(r#"{{"type":"compaction","id":"e",{ts},"summary":"x"}}"#),
+            format!(r#"{{"type":"message","id":"f",{ts},"message":{{"role":"toolResult"}}}}"#),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s.jsonl");
+        std::fs::write(&path, lines.join("\n")).unwrap();
+
+        let entries = PiAgentParser::with_data_dir(temp.path().to_path_buf())
+            .parse_all()
+            .unwrap();
+        let inputs: Vec<u64> = entries.iter().map(|e| e.input_tokens).collect();
+        assert_eq!(inputs, [10, 20, 30, 40]);
+        assert!(entries
+            .iter()
+            .all(|e| e.total_tokens() == e.input_tokens + 9
+                && e.cost_usd == Some(0.5)
+                && e.project.as_deref() == Some("/p")));
+        // Only `usage` lines name their model.
+        assert_eq!(entries[0].model, None);
+        assert_eq!(entries[2].model.as_deref(), Some("claude-opus-4-5"));
+        assert_eq!(entries[2].provider.as_deref(), Some("anthropic"));
+    }
+
+    #[test]
+    fn test_fork_copies_are_counted_once() {
+        // `/fork` copies entries unchanged under a new session id. Entry ids are
+        // short, so the same id at another time is a different entry.
+        let entry = |ts: &str| {
+            format!(
+                r#"{{"type":"message","id":"a1","timestamp":"{ts}","message":{{"role":"assistant","model":"m","usage":{{"input":10}}}}}}"#
+            )
+        };
+        let temp = tempfile::tempdir().unwrap();
+        for (session, extra) in [("p", None), ("f", Some(entry("2026-12-13T00:00:00Z")))] {
+            let mut lines = vec![
+                format!(r#"{{"type":"session","id":"{session}","cwd":"/p"}}"#),
+                entry("2026-12-12T00:00:00Z"),
+            ];
+            lines.extend(extra);
+            std::fs::write(
+                temp.path().join(format!("{session}.jsonl")),
+                lines.join("\n"),
+            )
+            .unwrap();
+        }
+        let entries = PiAgentParser::with_data_dir(temp.path().to_path_buf())
+            .parse_all()
+            .unwrap();
+        let mut days: Vec<String> = entries
+            .iter()
+            .map(|e| e.timestamp.date_naive().to_string())
+            .collect();
+        days.sort();
+        assert_eq!(days, ["2026-12-12", "2026-12-13"]);
     }
 }

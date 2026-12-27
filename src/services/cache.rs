@@ -77,11 +77,16 @@ fn normalize_model_keys(models: HashMap<String, ModelUsage>) -> HashMap<String, 
 /// subagents inheriting their parent session's. v23 re-dates Antigravity
 /// (agy 1.5.12+) generations from their steps instead of the DB mtime. v24
 /// backfills Codex rollouts compressed to `.jsonl.zst`. v25 deduplicates Codex
-/// fork replays across rollout files. v26 prices past days by the published
-/// rules (whole-request long-prompt rates, service tiers, Codex cache writes,
-/// US-only inference, dated price changes, Qwen ranges, retired models, and the
-/// Qwen, Grok, GLM, Kimi and MiniMax names) and backfills sessions CLIs moved
-/// elsewhere (Qwen Code subagents and archives, Gemini CLI sandbox).
+/// fork replays across rollout files. v26 counts model calls logged outside
+/// normal messages (Codex usage records, Pi compaction and summaries,
+/// Antigravity checkpoints), counts history copied by Pi forks once, keeps the
+/// fullest copy of a Claude Code response (#320) and recounts days priced before
+/// dotted model names matched their own price (#321). It also prices past days by
+/// the published rules (whole-request long-prompt rates, service tiers, Codex
+/// cache writes, US-only inference, dated price changes, Qwen ranges, retired
+/// models, and the Qwen, Grok, GLM, Kimi and MiniMax names) and backfills
+/// sessions CLIs moved elsewhere (Qwen Code subagents and archives, Gemini CLI
+/// sandbox).
 const CACHE_VERSION: u32 = 26;
 
 /// Margin subtracted from `updated_at` before taking its local date.
@@ -1284,7 +1289,12 @@ mod tests {
             .collect();
         assert_eq!(
             declared,
-            [("claude-code", 30), ("codex", 30), ("gemini", 30)]
+            [
+                ("claude-code", 30),
+                ("codex", 30),
+                ("gemini", 30),
+                ("qwen", 30)
+            ]
         );
     }
 

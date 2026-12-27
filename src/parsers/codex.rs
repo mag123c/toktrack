@@ -136,6 +136,10 @@ struct CodexPayload {
     /// `session_meta`) payloads; used as the project identifier.
     #[serde(default)]
     cwd: Option<String>,
+    /// Usage of one request, on `token_usage_record` lines. Kept untyped so a
+    /// different `usage` shape on another line cannot make that line unreadable.
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +168,10 @@ struct CodexTokenUsage {
 }
 
 impl CodexTokenUsage {
+    fn is_empty(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0 && self.cached_input_tokens == 0
+    }
+
     /// Usage since `earlier`, a previous cumulative snapshot.
     fn since(&self, earlier: &Self) -> Self {
         Self {
@@ -269,6 +277,14 @@ impl CodexParser {
             };
         }
 
+        if data.line_type == "token_usage_record" {
+            return payload
+                .usage
+                .as_ref()
+                .and_then(|usage| CodexTokenUsage::deserialize(usage).ok())
+                .map_or(ParseResult::Skip, ParseResult::UsageRecord);
+        }
+
         if data.line_type != "event_msg" {
             return ParseResult::Skip;
         }
@@ -346,6 +362,7 @@ enum ParseResult {
         provider: Option<String>,
         cwd: Option<String>,
     },
+    UsageRecord(CodexTokenUsage),
     TokenCount(TokenCountData),
 }
 
@@ -587,6 +604,10 @@ impl CodexParser {
         // must collapse. Both fields key the identity: `last` alone would also
         // drop a turn whose `total` genuinely advanced while `last` repeated.
         let mut prev_key: Option<(u64, u64, u64, u64, u64, u64)> = None;
+        // Newer Codex logs each request's usage just before its token_count. The
+        // record is authoritative: after a compaction the token_count reports no
+        // usage at all, and after a cut-off response it repeats the previous `last`.
+        let mut pending_record: Option<CodexTokenUsage> = None;
 
         for line_result in reader.lines() {
             let line = match line_result {
@@ -647,7 +668,9 @@ impl CodexParser {
                     }
                     // Re-emission identity is scoped to one session.
                     prev_key = None;
+                    pending_record = None;
                 }
+                ParseResult::UsageRecord(usage) => pending_record = Some(usage),
                 ParseResult::TokenCount(data) => {
                     // Collapse byte-identical re-emissions before anything else.
                     // Identity is (total, last); a repeat of `last` with an
@@ -676,21 +699,23 @@ impl CodexParser {
                     let delta = data.last.unwrap_or_else(|| data.total.since(&prev_totals));
                     prev_totals = data.total.clone();
 
-                    if delta.input_tokens == 0
-                        && delta.output_tokens == 0
-                        && delta.cached_input_tokens == 0
-                    {
+                    let usage = pending_record.take().unwrap_or_else(|| delta.clone());
+                    if usage.is_empty() {
                         continue;
                     }
 
                     // Normalize: input_tokens = non-cached only (Claude convention).
                     // Cache writes are part of the input, so they never add to it.
-                    let uncached = delta.input_tokens.saturating_sub(delta.cached_input_tokens);
-                    let cache_write = delta.cache_write_input_tokens.min(uncached);
+                    let uncached = usage.input_tokens.saturating_sub(usage.cached_input_tokens);
+                    let cache_write = usage.cache_write_input_tokens.min(uncached);
 
                     // Snapshot identity (total + delta). `parse_and_dedup` scopes
                     // it to the fork tree's root session, so a fork's replay of
-                    // its parent's events collides with the originals.
+                    // its parent's events collides with the originals. A replay has
+                    // no usage records, so the key uses the event's own delta, unless
+                    // that is empty: such a replay is skipped above, and only the
+                    // record tells apart compactions of two forks at the same total.
+                    let key = if delta.is_empty() { &usage } else { &delta };
                     let dedup_key = format!(
                         "codex:{}:{}:{}:{}:{}:{}:{}:{}:{}",
                         data.total.input_tokens,
@@ -698,9 +723,9 @@ impl CodexParser {
                         data.total.output_tokens,
                         data.total.reasoning_output_tokens,
                         data.total.total_tokens,
-                        delta.input_tokens,
-                        delta.cached_input_tokens,
-                        delta.output_tokens,
+                        key.input_tokens,
+                        key.cached_input_tokens,
+                        key.output_tokens,
                         delta.reasoning_output_tokens
                     );
 
@@ -712,8 +737,8 @@ impl CodexParser {
                         timestamp: data.timestamp,
                         model: current_model.clone(),
                         input_tokens: uncached - cache_write,
-                        output_tokens: delta.output_tokens,
-                        cache_read_tokens: delta.cached_input_tokens,
+                        output_tokens: usage.output_tokens,
+                        cache_read_tokens: usage.cached_input_tokens,
                         cache_creation_tokens: cache_write,
                         reasoning_tokens: 0,
                         cache_creation_5m_tokens: 0,
@@ -1855,5 +1880,133 @@ mod tests {
         for path in recent_local_sessions(5) {
             assert_service_tier_shape_known(&path);
         }
+    }
+
+    // ---- token_usage_record ----
+
+    fn usage_json((input, cached, output): Usage) -> String {
+        format!(
+            r#"{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output},"reasoning_output_tokens":0,"total_tokens":{}}}"#,
+            input + output
+        )
+    }
+
+    fn record(usage: Usage) -> String {
+        format!(
+            r#"{{"timestamp":"2026-10-21T10:00:00Z","type":"token_usage_record","payload":{{"response_id":"r","usage":{}}}}}"#,
+            usage_json(usage)
+        )
+    }
+
+    fn count(total: Usage, last: Usage) -> String {
+        usage_line("2026-10-21T10:00:01Z", total, last)
+    }
+
+    /// Parse one rollout and return each entry as `(non-cached, cached, output)`.
+    fn parse_usage(lines: &[String]) -> Vec<Usage> {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rollout.jsonl");
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        CodexParser::new()
+            .parse_file(&path)
+            .unwrap()
+            .iter()
+            .map(|e| (e.input_tokens, e.cache_read_tokens, e.output_tokens))
+            .collect()
+    }
+
+    #[test]
+    fn test_compaction_request_is_counted_from_its_usage_record() {
+        // The token_count after a compaction reports no usage and an unmoved total.
+        let entries = parse_usage(&[
+            record((100, 40, 10)),
+            count((100, 40, 10), (100, 40, 10)),
+            record((500, 200, 30)),
+            r#"{"timestamp":"2026-10-21T10:00:00Z","type":"compacted","payload":{"message":""}}"#
+                .to_string(),
+            count((100, 40, 10), (0, 0, 0)),
+        ]);
+        assert_eq!(entries, [(60, 40, 10), (300, 200, 30)]);
+    }
+
+    #[test]
+    fn test_usage_record_overrides_a_stale_last_usage() {
+        // A cut-off response advances `total` but repeats the previous `last`.
+        let entries = parse_usage(&[
+            record((100, 40, 10)),
+            count((100, 40, 10), (100, 40, 10)),
+            record((300, 100, 128)),
+            count((400, 140, 138), (100, 40, 10)),
+        ]);
+        assert_eq!(entries, [(60, 40, 10), (200, 100, 128)]);
+    }
+
+    #[test]
+    fn test_usage_record_is_not_spent_on_a_reemitted_token_count() {
+        let first = count((100, 40, 10), (100, 40, 10));
+        let entries = parse_usage(&[
+            record((100, 40, 10)),
+            first.clone(),
+            record((50, 0, 5)),
+            first,
+            count((150, 40, 15), (50, 0, 5)),
+        ]);
+        assert_eq!(entries, [(60, 40, 10), (50, 0, 5)]);
+    }
+
+    #[test]
+    fn test_fork_replay_without_records_still_deduplicates() {
+        // A fork replays token_count events but not the usage records.
+        let meta = |id: &str, parent: &str| {
+            format!(
+                r#"{{"timestamp":"2026-10-21T10:00:00Z","type":"session_meta","payload":{{"id":"{id}"{parent}}}}}"#
+            )
+        };
+        let counts = [
+            count((100, 40, 10), (100, 40, 10)),
+            count((400, 140, 138), (100, 40, 10)),
+            count((400, 140, 138), (0, 0, 0)),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let parent = [
+            meta("p", ""),
+            record((100, 40, 10)),
+            counts[0].clone(),
+            record((300, 100, 128)),
+            counts[1].clone(),
+            record((500, 200, 30)),
+            counts[2].clone(),
+        ];
+        let mut fork = vec![meta("f", r#","forked_from_id":"p""#)];
+        fork.extend(counts.map(|c| c.replace("2026-10-21", "2026-10-22")));
+        std::fs::write(temp.path().join("p.jsonl"), parent.join("\n")).unwrap();
+        std::fs::write(temp.path().join("f.jsonl"), fork.join("\n")).unwrap();
+
+        let entries = CodexParser::with_data_dir(temp.path().to_path_buf())
+            .parse_all()
+            .unwrap();
+        let total: u64 = entries.iter().map(UsageEntry::total_tokens).sum();
+        assert_eq!((entries.len(), total), (3, 110 + 428 + 530));
+    }
+
+    #[test]
+    fn test_compactions_in_sibling_forks_are_both_counted() {
+        // Both forks compact right after the replay, so their token_counts are
+        // identical and only the usage records differ.
+        let temp = tempfile::tempdir().unwrap();
+        for (id, compaction) in [("a", (500, 0, 30)), ("b", (600, 0, 40))] {
+            let rollout = [
+                meta_line("2026-10-22T10:00:00Z", id, Some("p")),
+                count((100, 40, 10), (100, 40, 10)),
+                record(compaction),
+                count((100, 40, 10), (0, 0, 0)),
+            ];
+            std::fs::write(temp.path().join(format!("{id}.jsonl")), rollout.join("\n")).unwrap();
+        }
+        let entries = CodexParser::with_data_dir(temp.path().to_path_buf())
+            .parse_all()
+            .unwrap();
+        let total: u64 = entries.iter().map(UsageEntry::total_tokens).sum();
+        assert_eq!((entries.len(), total), (3, 110 + 530 + 640));
     }
 }
