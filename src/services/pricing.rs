@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// LiteLLM pricing URL
@@ -281,6 +282,10 @@ pub struct PricingService {
     #[allow(dead_code)]
     cache_path: PathBuf,
     custom: Option<CustomPricingConfig>,
+    /// Table key found by the substring scan for each model name (`None`: no
+    /// match). The scan walks the whole table and costs are computed per entry,
+    /// so each name is scanned only once.
+    scanned_keys: Mutex<HashMap<String, Option<String>>>,
 }
 
 impl PricingService {
@@ -294,11 +299,20 @@ impl PricingService {
     pub fn with_cache_path(cache_path: PathBuf) -> Result<Self> {
         let cache = Self::load_or_fetch_cache(&cache_path)?;
         let custom = Self::load_custom_pricing();
-        Ok(Self {
+        Ok(Self::from_parts(cache, cache_path, custom))
+    }
+
+    fn from_parts(
+        cache: PricingCache,
+        cache_path: PathBuf,
+        custom: Option<CustomPricingConfig>,
+    ) -> Self {
+        Self {
             cache,
             cache_path,
             custom,
-        })
+            scanned_keys: Mutex::default(),
+        }
     }
 
     /// Create a PricingService, preferring cache but refreshing if expired or corrupt.
@@ -308,60 +322,30 @@ impl PricingService {
         let cache_path = Self::default_cache_path().ok()?;
         let custom = Self::load_custom_pricing();
 
-        match Self::load_cache(&cache_path) {
-            Ok(cache) if !cache.is_expired() => Some(Self {
-                cache,
-                cache_path,
-                custom,
-            }),
-            Ok(cache) => {
-                if let Ok(fresh) = Self::fetch_pricing() {
+        let cache = match Self::load_cache(&cache_path) {
+            Ok(cache) if !cache.is_expired() => cache,
+            stale => match Self::fetch_pricing() {
+                Ok(fresh) => {
                     let _ = Self::save_cache(&cache_path, &fresh);
-                    Some(Self {
-                        cache: fresh,
-                        cache_path,
-                        custom,
-                    })
-                } else {
-                    Some(Self {
-                        cache,
-                        cache_path,
-                        custom,
-                    })
+                    fresh
                 }
-            }
-            Err(_) => {
-                if let Ok(fresh) = Self::fetch_pricing() {
-                    let _ = Self::save_cache(&cache_path, &fresh);
-                    Some(Self {
-                        cache: fresh,
-                        cache_path,
-                        custom,
-                    })
-                } else {
+                Err(_) => stale.unwrap_or_else(|_| {
                     eprintln!(
                         "[toktrack] Warning: pricing cache unreadable and fetch failed; \
                          using bundled offline snapshot (costs may be stale)"
                     );
-                    Some(Self {
-                        cache: Self::snapshot_cache(),
-                        cache_path,
-                        custom,
-                    })
-                }
-            }
-        }
+                    Self::snapshot_cache()
+                }),
+            },
+        };
+        Some(Self::from_parts(cache, cache_path, custom))
     }
 
     /// Cache-only constructor with custom path (for testing)
     #[allow(dead_code)]
     pub fn from_cache_only_with_path(cache_path: &PathBuf) -> Option<Self> {
         let cache = Self::load_cache(cache_path).ok()?;
-        Some(Self {
-            cache,
-            cache_path: cache_path.clone(),
-            custom: None,
-        })
+        Some(Self::from_parts(cache, cache_path.clone(), None))
     }
 
     /// Get the default cache path (~/.toktrack/pricing.json)
@@ -720,14 +704,27 @@ impl PricingService {
             }
         }
 
+        let mut scanned = self
+            .scanned_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !scanned.contains_key(model) {
+            let key = self.scan_for_key(model, &normalized);
+            scanned.insert(model.to_string(), key.cloned());
+        }
+        self.cache.models.get(scanned.get(model)?.as_ref()?)
+    }
+
+    /// Longest table key contained in the model name.
+    fn scan_for_key(&self, model: &str, normalized: &str) -> Option<&String> {
         let lower = normalized.to_lowercase();
         // Table keys keep their dots (`gpt-5.5`), so match the name as written too.
         // There a following digit rejects the match: `fable-5-20260101` is not `fable-5-2`.
         let written = model.to_lowercase();
         // Ranked by (matched name length, shorter raw key) so the longest match
         // wins and, on a tie, the unprefixed key beats its `gemini/` twin.
-        let mut best: Option<((usize, std::cmp::Reverse<usize>), &ModelPricing)> = None;
-        for (key, pricing) in &self.cache.models {
+        let mut best: Option<((usize, std::cmp::Reverse<usize>), &String)> = None;
+        for key in self.cache.models.keys() {
             let key_lower = key.to_lowercase();
             // Skip provider-prefixed keys (azure/, openrouter/, etc.), except
             // Google's first-party `gemini/` keys: LiteLLM lists newer Gemini
@@ -742,10 +739,10 @@ impl PricingService {
                     !written[at + name.len()..].starts_with(|c: char| c.is_ascii_digit())
                 });
             if !name.is_empty() && found && best.is_none_or(|(r, _)| rank > r) {
-                best = Some((rank, pricing));
+                best = Some((rank, key));
             }
         }
-        best.map(|(_, p)| p)
+        best.map(|(_, key)| key)
     }
 
     /// Force refresh pricing data
@@ -755,6 +752,7 @@ impl PricingService {
             .map_err(|e| ToktrackError::Pricing(format!("Refresh failed: {}", e)))?;
         let _ = Self::save_cache(&self.cache_path, &cache);
         self.cache = cache;
+        self.scanned_keys = Mutex::default();
         Ok(())
     }
 
@@ -828,44 +826,35 @@ mod tests {
         fs::write(cache_path, content).unwrap();
     }
 
-    /// A service whose table has exactly these `(model, input rate)` rows.
-    fn service_with_rates(rows: &[(&str, f64)]) -> (PricingService, TempDir) {
-        let temp_dir = TempDir::new().unwrap();
-        let cache_path = temp_dir.path().join("pricing.json");
-        let models = rows
-            .iter()
-            .map(|&(name, rate)| {
-                let pricing = ModelPricing {
-                    input_cost_per_token: Some(rate),
-                    ..Default::default()
-                };
-                (name.to_string(), pricing)
-            })
-            .collect();
-        let cache = PricingCache {
-            fetched_at: i64::MAX,
-            models,
-        };
-        fs::write(&cache_path, serde_json::to_string(&cache).unwrap()).unwrap();
-        let service = PricingService::from_cache_only_with_path(&cache_path).unwrap();
-        (service, temp_dir)
-    }
-
     #[test]
     fn test_dotted_key_matches_prefixed_and_suffixed_names() {
-        let (service, _temp) = service_with_rates(&[("gpt-5", 1.0), ("gpt-5.5", 5.0)]);
+        let service = service_with_input_rates(&[("gpt-5", 1.0), ("gpt-5.5", 5.0)]);
         for name in ["openai/gpt-5.5", "gpt-5.5-high", "OpenAI/GPT-5.5"] {
-            let rate = service.get_pricing(name).unwrap().input_cost_per_token;
-            assert_eq!(rate, Some(5.0), "{name}");
+            assert_eq!(input_rate(&service, name), Some(5.0), "{name}");
         }
     }
 
     #[test]
+    fn test_repeated_lookups_scan_the_table_once_per_name() {
+        let service = service_with_input_rates(&[("gpt-5.5", 5.0)]);
+        for _ in 0..2 {
+            assert_eq!(input_rate(&service, "openai/gpt-5.5"), Some(5.0));
+            assert_eq!(input_rate(&service, "local-model"), None);
+        }
+        let scanned = service.scanned_keys.lock().unwrap();
+        assert_eq!(scanned.len(), 2);
+        assert_eq!(scanned["openai/gpt-5.5"].as_deref(), Some("gpt-5.5"));
+        assert_eq!(scanned["local-model"], None);
+    }
+
+    #[test]
     fn test_date_suffix_is_not_read_as_a_minor_version() {
-        let (service, _temp) =
-            service_with_rates(&[("claude-fable-5", 10.0), ("claude-fable-5-2", 8.0)]);
-        let pricing = service.get_pricing("anthropic/claude-fable-5-20260101");
-        assert_eq!(pricing.unwrap().input_cost_per_token, Some(10.0));
+        let service =
+            service_with_input_rates(&[("claude-fable-5", 10.0), ("claude-fable-5-2", 8.0)]);
+        assert_eq!(
+            input_rate(&service, "anthropic/claude-fable-5-20260101"),
+            Some(10.0)
+        );
     }
 
     fn create_test_service() -> (PricingService, TempDir) {
@@ -1205,14 +1194,14 @@ mod tests {
                 )
             })
             .collect();
-        PricingService {
-            cache: PricingCache {
+        PricingService::from_parts(
+            PricingCache {
                 fetched_at: 0,
                 models,
             },
-            cache_path: PathBuf::from("/dev/null"),
-            custom: None,
-        }
+            PathBuf::from("/dev/null"),
+            None,
+        )
     }
 
     fn input_rate(service: &PricingService, model: &str) -> Option<f64> {
@@ -1332,11 +1321,7 @@ mod tests {
     #[test]
     fn test_bare_grok_id_is_unreachable_in_pricing_table() {
         let cache = PricingService::snapshot_cache();
-        let service = PricingService {
-            cache,
-            cache_path: PathBuf::from("/dev/null"),
-            custom: None,
-        };
+        let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
 
         // The provider-prefixed key exists and prices.
         assert!(
@@ -1393,11 +1378,7 @@ mod tests {
             "snapshot should carry the bulk of LiteLLM models, got {}",
             cache.models.len()
         );
-        let service = PricingService {
-            cache,
-            cache_path: PathBuf::from("/dev/null"),
-            custom: None,
-        };
+        let service = PricingService::from_parts(cache, PathBuf::from("/dev/null"), None);
         // exact, dotted-key, and date-suffix-normalized resolution against the real snapshot
         assert!(service.get_pricing("claude-opus-4-5").is_some());
         assert!(service.get_pricing("gemini-2.5-pro").is_some());
