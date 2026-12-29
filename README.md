@@ -359,6 +359,7 @@ Custom pricing can be set in `~/.toktrack/pricing.toml`. Enter every rate in US 
 ~/.toktrack/
 ├── cache/
 │   ├── claude-code_daily.json   # Daily cost summaries
+│   ├── claude-code_progress.jsonl # Read position per log, safe to delete
 │   ├── codex_daily.json
 │   ├── codex@devbox_daily.json
 │   ├── gemini_daily.json

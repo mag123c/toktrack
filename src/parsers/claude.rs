@@ -1,16 +1,19 @@
 //! Claude Code JSONL parser
 
-use crate::types::{PriceModifiers, Result, Speed, ToktrackError, UsageEntry};
+use crate::types::{PriceModifiers, Result, Speed, UsageEntry};
 use chrono::{DateTime, Utc};
 use memchr::memmem::Finder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::SystemTime;
 
-use super::{read_line, CLIParser, LOG_BUFFER_SIZE};
+use super::progress::{read_whole, FileState, ProgressStore};
+use super::{modified_since, CLIParser, ProgressFile};
 
 /// Claude Code JSONL line structure (assistant messages with usage)
 #[derive(Deserialize)]
@@ -91,7 +94,7 @@ impl ClaudeCodeParser {
     }
 
     /// Parse a single JSONL line (zero-copy with borrowed strings)
-    fn parse_line(&self, line: &mut [u8]) -> Option<UsageEntry> {
+    fn parse_line(line: &mut [u8]) -> Option<UsageEntry> {
         if line.is_empty() {
             return None;
         }
@@ -196,6 +199,86 @@ fn parent_transcript(path: &Path) -> Option<PathBuf> {
     Some(session_dir.with_file_name(name))
 }
 
+/// What one transcript has said so far.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Transcript {
+    /// `cwd` follows every `cd`, and subagents start wherever the parent
+    /// currently is, so per-line attribution scatters one session across a
+    /// project per subdirectory. Everything is attributed to the launch
+    /// directory: the parent session's for subagent transcripts, else this
+    /// transcript's own first `cwd`.
+    launch: Option<String>,
+    entries: Vec<UsageEntry>,
+}
+
+impl FileState for Transcript {
+    fn start(path: &Path) -> Self {
+        Self {
+            launch: parent_transcript(path).and_then(|parent| launch_project(&parent)),
+            entries: Vec::new(),
+        }
+    }
+
+    /// A parent that now names a project must be the one every kept entry
+    /// already has. The entries are checked too: one read before the parent had
+    /// a `cwd` may carry none, even when the launch matches. Without a parent's
+    /// project, what was kept stands, so a deleted parent still counts.
+    fn still_holds(&self, start: &Self) -> bool {
+        start.launch.is_none()
+            || (self.launch == start.launch
+                && self.entries.iter().all(|e| e.project == start.launch))
+    }
+
+    fn apply_line(&mut self, line: &mut Vec<u8>) {
+        static USAGE_KEY: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"usage\""));
+
+        if self.launch.is_none() {
+            self.launch = std::str::from_utf8(line).ok().and_then(line_project);
+        }
+
+        // Most of a transcript is tool output. Only lines with a `usage` key
+        // can become an entry, so the rest is not worth parsing.
+        if USAGE_KEY.find(line).is_none() {
+            return;
+        }
+
+        if let Some(mut entry) = ClaudeCodeParser::parse_line(line) {
+            if self.launch.is_some() {
+                entry.project.clone_from(&self.launch);
+            }
+            self.entries.push(entry);
+        }
+    }
+
+    fn compact(&mut self) {
+        self.entries = keep_fullest_copies(std::mem::take(&mut self.entries));
+    }
+}
+
+/// Claude Code writes one line per content block of a response, and earlier
+/// lines can carry a partial `output_tokens`. Keep the copy with the most
+/// tokens, in the first copy's place.
+fn keep_fullest_copies(entries: Vec<UsageEntry>) -> Vec<UsageEntry> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut deduped: Vec<UsageEntry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry.dedup_hash().map(|hash| index.entry(hash)) {
+            Some(Entry::Occupied(slot)) => {
+                let kept = &mut deduped[*slot.get()];
+                if entry.total_tokens() > kept.total_tokens() {
+                    *kept = entry;
+                }
+            }
+            Some(Entry::Vacant(slot)) => {
+                slot.insert(deduped.len());
+                deduped.push(entry);
+            }
+            None => deduped.push(entry),
+        }
+    }
+    deduped
+}
+
 /// Map a session `cwd` to its project. Worktree sessions and `isolation:
 /// worktree` subagents run in `<repo>/.claude/worktrees/<name>`, which would
 /// otherwise split each worktree into its own project; fold them into `<repo>`.
@@ -248,63 +331,24 @@ impl CLIParser for ClaudeCodeParser {
     }
 
     fn parse_file(&self, path: &Path) -> Result<Vec<UsageEntry>> {
-        let file = File::open(path).map_err(ToktrackError::Io)?;
-        let mut reader = BufReader::with_capacity(LOG_BUFFER_SIZE, file);
-        let usage_key = Finder::new(b"\"usage\"");
-        let mut entries = Vec::new();
-
-        // `cwd` follows every `cd`, and subagents start wherever the parent
-        // currently is, so per-line attribution scatters one session across a
-        // project per subdirectory. Attribute everything to the launch
-        // directory: the parent session's for subagent transcripts, else this
-        // transcript's own first `cwd`.
-        let mut launch = parent_transcript(path).and_then(|parent| launch_project(&parent));
-
-        let mut line = Vec::new();
-        while read_line(&mut reader, &mut line).map_err(ToktrackError::Io)? {
-            if launch.is_none() {
-                launch = std::str::from_utf8(&line).ok().and_then(line_project);
-            }
-
-            // Most of a transcript is tool output. Only lines with a `usage` key
-            // can become an entry, so the rest is not worth parsing.
-            if usage_key.find(&line).is_none() {
-                continue;
-            }
-
-            if let Some(mut entry) = self.parse_line(&mut line) {
-                if launch.is_some() {
-                    entry.project.clone_from(&launch);
-                }
-                entries.push(entry);
-            }
-        }
-
-        Ok(entries)
+        Ok(read_whole::<Transcript>(path)?.entries)
     }
 
-    /// Claude Code writes one line per content block of a response, and earlier
-    /// lines can carry a partial `output_tokens`. Keep the copy with the most
-    /// tokens, in the first copy's place.
+    fn parse_recent_files_with_progress(
+        &self,
+        since: SystemTime,
+        progress: &ProgressFile,
+    ) -> Result<Vec<UsageEntry>> {
+        let mut recent = self.collect_files();
+        recent.retain(|f| modified_since(f, since));
+        let mut store = ProgressStore::<Transcript>::load(progress);
+        let _ = store.read(&recent);
+        let entries = store.finish().into_iter().flat_map(|t| t.entries);
+        Ok(self.dedup(entries.collect()))
+    }
+
     fn dedup(&self, entries: Vec<UsageEntry>) -> Vec<UsageEntry> {
-        let mut index: HashMap<String, usize> = HashMap::new();
-        let mut deduped: Vec<UsageEntry> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            match entry.dedup_hash().map(|hash| index.entry(hash)) {
-                Some(Entry::Occupied(slot)) => {
-                    let kept = &mut deduped[*slot.get()];
-                    if entry.total_tokens() > kept.total_tokens() {
-                        *kept = entry;
-                    }
-                }
-                Some(Entry::Vacant(slot)) => {
-                    slot.insert(deduped.len());
-                    deduped.push(entry);
-                }
-                None => deduped.push(entry),
-            }
-        }
-        deduped
+        keep_fullest_copies(entries)
     }
 }
 
@@ -614,19 +658,17 @@ mod tests {
 
     #[test]
     fn test_parse_line_extracts_cwd_as_project() {
-        let parser = ClaudeCodeParser::with_data_dir(PathBuf::from("tests/fixtures"));
         let line = r#"{"type":"assistant","timestamp":"2026-01-15T10:00:01.500Z","cwd":"/work/demo","message":{"model":"claude-sonnet-4","id":"msg-x","usage":{"input_tokens":100,"output_tokens":50}}}"#;
         let mut bytes = line.as_bytes().to_vec();
-        let entry = parser.parse_line(&mut bytes).expect("entry parsed");
+        let entry = ClaudeCodeParser::parse_line(&mut bytes).expect("entry parsed");
         assert_eq!(entry.project.as_deref(), Some("/work/demo"));
     }
 
     #[test]
     fn test_parse_line_folds_worktree_cwd_into_repo_project() {
-        let parser = ClaudeCodeParser::with_data_dir(PathBuf::from("tests/fixtures"));
         let line = r#"{"type":"assistant","timestamp":"2026-01-15T10:00:01.500Z","cwd":"G:\\work\\demo\\.claude\\worktrees\\agent-a1b2c3","message":{"model":"claude-sonnet-4","id":"msg-w","usage":{"input_tokens":100,"output_tokens":50}}}"#;
         let mut bytes = line.as_bytes().to_vec();
-        let entry = parser.parse_line(&mut bytes).expect("entry parsed");
+        let entry = ClaudeCodeParser::parse_line(&mut bytes).expect("entry parsed");
         assert_eq!(entry.project.as_deref(), Some(r"G:\work\demo"));
     }
 
@@ -794,10 +836,9 @@ mod tests {
 
     #[test]
     fn test_parse_line_without_cwd_has_no_project() {
-        let parser = ClaudeCodeParser::with_data_dir(PathBuf::from("tests/fixtures"));
         let line = r#"{"type":"assistant","timestamp":"2026-01-15T10:00:01.500Z","message":{"model":"claude-sonnet-4","id":"msg-y","usage":{"input_tokens":100,"output_tokens":50}}}"#;
         let mut bytes = line.as_bytes().to_vec();
-        let entry = parser.parse_line(&mut bytes).expect("entry parsed");
+        let entry = ClaudeCodeParser::parse_line(&mut bytes).expect("entry parsed");
         assert_eq!(entry.project, None);
     }
 
@@ -915,11 +956,10 @@ mod tests {
 
     #[test]
     fn test_claude_parses_fast_speed() {
-        let parser = ClaudeCodeParser::with_data_dir(PathBuf::from("/tmp"));
         let line = r#"{"type":"assistant","timestamp":"2026-08-18T10:00:00.000Z","message":{"model":"claude-opus-5","id":"msg-fast","usage":{"input_tokens":10,"output_tokens":5,"speed":"fast"}}}"#;
         let mut bytes = line.as_bytes().to_vec();
 
-        let entry = parser.parse_line(&mut bytes).unwrap();
+        let entry = ClaudeCodeParser::parse_line(&mut bytes).unwrap();
 
         assert_eq!(
             entry.price_modifiers.speed,
@@ -930,18 +970,16 @@ mod tests {
 
     #[test]
     fn test_claude_standard_speed_is_not_fast() {
-        let parser = ClaudeCodeParser::with_data_dir(PathBuf::from("/tmp"));
         let line = r#"{"type":"assistant","timestamp":"2026-08-18T10:00:00.000Z","message":{"model":"claude-opus-5","id":"msg-std","usage":{"input_tokens":10,"output_tokens":5,"speed":"standard"}}}"#;
         let mut bytes = line.as_bytes().to_vec();
 
-        let entry = parser.parse_line(&mut bytes).unwrap();
+        let entry = ClaudeCodeParser::parse_line(&mut bytes).unwrap();
 
         assert_eq!(entry.price_modifiers.speed, Speed::Standard);
     }
 
     #[test]
     fn test_claude_parses_us_only_inference() {
-        let parser = ClaudeCodeParser::with_data_dir(PathBuf::from("/tmp"));
         for (geo, us_only) in [
             (r#","inference_geo":"us""#, true),
             (r#","inference_geo":"global""#, false),
@@ -952,7 +990,7 @@ mod tests {
             let line = format!(
                 r#"{{"type":"assistant","timestamp":"2026-08-18T10:00:00.000Z","message":{{"model":"claude-opus-5","id":"msg-geo","usage":{{"input_tokens":10,"output_tokens":5{geo}}}}}}}"#
             );
-            let entry = parser.parse_line(&mut line.into_bytes()).unwrap();
+            let entry = ClaudeCodeParser::parse_line(&mut line.into_bytes()).unwrap();
 
             let expected = PriceModifiers {
                 speed: Speed::Standard,
@@ -964,11 +1002,10 @@ mod tests {
 
     #[test]
     fn test_claude_parses_fast_us_only_request() {
-        let parser = ClaudeCodeParser::with_data_dir(PathBuf::from("/tmp"));
         let line = r#"{"type":"assistant","timestamp":"2026-08-18T10:00:00.000Z","message":{"model":"claude-opus-5","id":"msg-fast-us","usage":{"input_tokens":10,"output_tokens":5,"speed":"fast","inference_geo":"us"}}}"#;
         let mut bytes = line.as_bytes().to_vec();
 
-        let entry = parser.parse_line(&mut bytes).unwrap();
+        let entry = ClaudeCodeParser::parse_line(&mut bytes).unwrap();
 
         let expected = PriceModifiers {
             speed: Speed::Fast,

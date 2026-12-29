@@ -11,6 +11,7 @@ mod grok;
 mod omp;
 mod opencode;
 mod pi_agent;
+mod progress;
 mod qwen;
 
 pub use antigravity::AntigravityParser;
@@ -23,6 +24,7 @@ pub use grok::GrokParser;
 pub use omp::OmpParser;
 pub use opencode::OpenCodeParser;
 pub use pi_agent::PiAgentParser;
+pub use progress::ProgressFile;
 pub use qwen::QwenParser;
 
 use crate::types::{Result, UsageEntry};
@@ -63,21 +65,43 @@ pub(super) fn glob_patterns_under(dir: &Path, patterns: &[&str]) -> Vec<PathBuf>
 /// spend more time in `read` calls than in parsing.
 pub(super) const LOG_BUFFER_SIZE: usize = 256 * 1024;
 
+/// What [`read_line`] took from the input.
+pub(super) struct ReadLine {
+    /// Bytes consumed, the line ending included.
+    pub len: u64,
+    /// False only for a last line that has no line ending.
+    pub ended: bool,
+}
+
 /// Read the next line into `line`, replacing its contents and leaving out the
-/// line ending. Returns false at the end of the input. Unlike `BufRead::lines`,
+/// line ending. Returns None at the end of the input. Unlike `BufRead::lines`,
 /// it reuses the buffer and does not require UTF-8, which the JSON parser checks.
-pub(super) fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+pub(super) fn read_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+) -> io::Result<Option<ReadLine>> {
     line.clear();
-    if reader.read_until(b'\n', line)? == 0 {
-        return Ok(false);
+    let len = reader.read_until(b'\n', line)? as u64;
+    if len == 0 {
+        return Ok(None);
     }
-    if line.last() == Some(&b'\n') {
+    let ended = line.last() == Some(&b'\n');
+    if ended {
         line.pop();
         if line.last() == Some(&b'\r') {
             line.pop();
         }
     }
-    Ok(true)
+    Ok(Some(ReadLine { len, ended }))
+}
+
+/// The warm window's mtime filter. A file whose mtime cannot be read is
+/// included, the safe direction.
+pub(super) fn modified_since(path: &Path, since: SystemTime) -> bool {
+    path.metadata()
+        .and_then(|m| m.modified())
+        .map(|mtime| mtime >= since)
+        .unwrap_or(true)
 }
 
 /// Deduplicate by `UsageEntry::dedup_hash`; the first copy wins.
@@ -142,14 +166,20 @@ pub trait CLIParser: Send + Sync {
         let all_files = self.collect_files();
         let recent: Vec<PathBuf> = all_files
             .into_iter()
-            .filter(|f| {
-                f.metadata()
-                    .and_then(|m| m.modified())
-                    .map(|mtime| mtime >= since)
-                    .unwrap_or(true) // include on mtime failure (safe direction)
-            })
+            .filter(|f| modified_since(f, since))
             .collect();
         Self::parse_and_dedup(self, &recent)
+    }
+
+    /// [`Self::parse_recent_files`] for a source whose logs are append-only:
+    /// `progress` records how far each file was read, so a later run reads only
+    /// what was added. The result is the same. Other sources ignore `progress`.
+    fn parse_recent_files_with_progress(
+        &self,
+        since: SystemTime,
+        _progress: &ProgressFile,
+    ) -> Result<Vec<UsageEntry>> {
+        self.parse_recent_files(since)
     }
 
     /// Collect all files matching the glob pattern
@@ -303,10 +333,19 @@ mod tests {
         let mut input: &[u8] = b"first line\r\n\n\xff\nlast";
         let mut line = Vec::new();
         let mut lines = Vec::new();
-        while read_line(&mut input, &mut line).unwrap() {
-            lines.push(line.clone());
+        while let Some(read) = read_line(&mut input, &mut line).unwrap() {
+            lines.push((line.clone(), read.len, read.ended));
         }
-        assert_eq!(lines, [&b"first line"[..], b"", b"\xff", b"last"]);
+        let expected: [(&[u8], u64, bool); 4] = [
+            (b"first line", 12, true),
+            (b"", 1, true),
+            (b"\xff", 2, true),
+            (b"last", 4, false),
+        ];
+        assert_eq!(
+            lines,
+            expected.map(|(line, len, ended)| (line.to_vec(), len, ended))
+        );
     }
 
     #[test]

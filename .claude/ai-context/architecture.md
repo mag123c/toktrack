@@ -40,6 +40,8 @@ trait CLIParser: Send + Sync {
     fn parse_file(&self, path: &Path) -> Result<Vec<UsageEntry>>;
     fn parse_all(&self) -> Result<Vec<UsageEntry>>;           // full parse (rayon)
     fn parse_recent_files(&self, since: SystemTime) -> Result<Vec<UsageEntry>>; // mtime filter
+    fn parse_recent_files_with_progress(&self, since, progress: &ProgressFile)  // same result, reads only
+        -> Result<Vec<UsageEntry>>;  // added bytes (Claude Code, Codex; others default to parse_recent_files)
     fn collect_files(&self) -> Vec<PathBuf>;                  // glob collect
     fn parse_and_dedup(&self, files: &[PathBuf]) -> Result<Vec<UsageEntry>>;    // shared logic
 }
@@ -64,7 +66,8 @@ trait CLIParser: Send + Sync {
 ```
 [Warm Path] cache exists:
 1. PricingService::from_cache_only()    → no network
-2. parse_recent_files(yesterday 00:00)   → mtime filter
+2. parse_recent_files_with_progress(yesterday 00:00)
+                                         → mtime filter; Claude Code and Codex read only added bytes
 3. cache.load_or_compute(entries)       → cached past + fresh today
 4. Aggregator::total_from_daily()       → no raw entries needed
 5. Aggregator::by_model_from_daily()    → no raw entries needed
@@ -95,9 +98,12 @@ trait CLIParser: Send + Sync {
 ## Cache (~/.toktrack/)
 ```
 cache/
-├── {cli}_daily.json  # DailySummary cache (recomputes dates with new entries; days past `CLIParser::log_retention_days` never shrink)
-└── pricing.json      # LiteLLM 1h TTL
+├── {cli}_daily.json        # DailySummary cache (recomputes dates with new entries; days past `CLIParser::log_retention_days` never shrink)
+├── {cli}_progress.jsonl    # Claude Code, Codex: how far each warm-window log was read and what was found
+└── pricing.json            # LiteLLM 1h TTL
 ```
+
+Progress (`parsers/progress.rs`): a header line with the key (release version + `CACHE_VERSION`, so both reread the logs once), then one line per file: `offset`, `modified`, a hash of the up to 4 KiB before `offset`, and the parser state. A file with the same length and mtime is not opened; a longer one whose hash still matches is read from `offset`; anything else, and any changed `.jsonl.zst`, is read whole. A last line without a line ending counts but is not stored. Only files of the current run are kept. It can be deleted at any time; a damaged or unwritable file only costs a full read.
 
 ## Deps
 ```toml
