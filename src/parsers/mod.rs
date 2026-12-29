@@ -28,6 +28,7 @@ pub use qwen::QwenParser;
 use crate::types::{Result, UsageEntry};
 use rayon::prelude::*;
 use std::collections::HashSet;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -56,6 +57,27 @@ pub(super) fn glob_patterns_under(dir: &Path, patterns: &[&str]) -> Vec<PathBuf>
         }
     }
     out
+}
+
+/// Read buffer for JSONL logs, which run to gigabytes: the default 8 KiB would
+/// spend more time in `read` calls than in parsing.
+pub(super) const LOG_BUFFER_SIZE: usize = 256 * 1024;
+
+/// Read the next line into `line`, replacing its contents and leaving out the
+/// line ending. Returns false at the end of the input. Unlike `BufRead::lines`,
+/// it reuses the buffer and does not require UTF-8, which the JSON parser checks.
+pub(super) fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    if reader.read_until(b'\n', line)? == 0 {
+        return Ok(false);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    }
+    Ok(true)
 }
 
 /// Deduplicate by `UsageEntry::dedup_hash`; the first copy wins.
@@ -275,6 +297,17 @@ impl Default for ParserRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_read_line_strips_endings_and_reuses_the_buffer() {
+        let mut input: &[u8] = b"first line\r\n\n\xff\nlast";
+        let mut line = Vec::new();
+        let mut lines = Vec::new();
+        while read_line(&mut input, &mut line).unwrap() {
+            lines.push(line.clone());
+        }
+        assert_eq!(lines, [&b"first line"[..], b"", b"\xff", b"last"]);
+    }
 
     #[test]
     fn test_registry_default_parsers() {

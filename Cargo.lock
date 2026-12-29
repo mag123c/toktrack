@@ -2816,6 +2816,7 @@ dependencies = [
  "directories",
  "fs2",
  "glob",
+ "memchr",
  "ratatui",
  "rayon",
  "reqwest",
