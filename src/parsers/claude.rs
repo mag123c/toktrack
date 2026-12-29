@@ -361,7 +361,7 @@ mod tests {
         for line in [
             br#"{"type":"user","cwd":"/work/demo","message":{"content":"{\"usage\":{\"input_tokens\":1}}"}}"#.to_vec(),
             usage("a").into_bytes(),
-            b"{\"usage\":\"\xff\"}".to_vec(),
+            [&usage("bad").as_bytes()[..usage("bad").len() - 1], b",\"note\":\"\xff\"}"].concat(),
             Vec::new(),
             [usage("b").as_bytes(), b"\r"].concat(),
             br#"{"type":"user","message":{"content":"no usage key"}}"#.to_vec(),

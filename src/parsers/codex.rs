@@ -837,7 +837,13 @@ mod tests {
     fn test_line_that_is_not_utf8_is_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rollout-s.jsonl");
-        let mut log = b"{\"type\":\"\xff\"}\n".to_vec();
+        let mut log = concat!(
+            r#"{"timestamp":"2026-09-20T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":"#,
+            r#"{"total_token_usage":{"input_tokens":9,"output_tokens":9}},"note":""#
+        )
+        .as_bytes()
+        .to_vec();
+        log.extend(b"\xff\"}}\n");
         log.extend(std::fs::read(fixture_path("multi-turn-session.jsonl")).unwrap());
         std::fs::write(&path, log).unwrap();
         let parser = CodexParser::with_data_dir(dir.path().to_path_buf());

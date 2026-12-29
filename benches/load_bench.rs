@@ -8,8 +8,9 @@
 //! ```
 //!
 //! The logs are generated in the proportions of real ones (most bytes are tool
-//! output, few lines carry usage), so results compare across machines. Set
-//! `TOKTRACK_BENCH_REAL=1` to read this machine's Claude Code and Codex logs
+//! output, few lines carry usage), so results compare across machines. All of
+//! them count as changed since yesterday, which makes this a heavy user's day.
+//! Set `TOKTRACK_BENCH_REAL=1` to read this machine's Claude Code and Codex logs
 //! instead. The toktrack cache lives in a temporary home either way.
 
 use chrono::Utc;
@@ -18,6 +19,7 @@ use std::fs::{self, File, OpenOptions};
 use std::hint::black_box;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use toktrack::services::pricing::PRICING_CACHE_VERSION;
 use toktrack::services::DataLoaderService;
 
 const MIB: usize = 1024 * 1024;
@@ -27,6 +29,24 @@ const SESSION_SIZES: [usize; 25] = {
     sizes[0] = 128 * MIB;
     sizes
 };
+
+/// Variables that would let another parser find real logs outside the temporary
+/// home.
+const OTHER_LOG_VARIABLES: [&str; 13] = [
+    "ANTIGRAVITY_GEMINI_DIRS",
+    "CLINE_DATA_DIR",
+    "CLINE_DIR",
+    "CLINE_SESSION_DATA_DIR",
+    "COPILOT_HOME",
+    "GEMINI_CLI_HOME",
+    "GROK_HOME",
+    "OPENCODE_DATA_DIR",
+    "PI_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "PI_CONFIG_DIR",
+    "QWEN_HOME",
+    "XDG_DATA_HOME",
+];
 
 #[derive(Clone, Copy)]
 enum Cli {
@@ -134,7 +154,7 @@ fn use_home(home: &Path) {
     let toktrack = home.join(".toktrack");
     fs::create_dir_all(&toktrack).unwrap();
     let prices = format!(
-        r#"{{"fetched_at":{},"models":{{}}}}"#,
+        r#"{{"version":{PRICING_CACHE_VERSION},"fetched_at":{},"models":{{}}}}"#,
         Utc::now().timestamp()
     );
     fs::write(toktrack.join("pricing.json"), prices).unwrap();
@@ -160,6 +180,10 @@ fn bench_warm_load(c: &mut Criterion) {
     };
     let real_logs = std::env::var_os("TOKTRACK_BENCH_REAL")
         .map(|_| [Cli::Claude, Cli::Codex].map(|cli| (cli, real_root(cli))));
+
+    for variable in OTHER_LOG_VARIABLES {
+        std::env::remove_var(variable);
+    }
 
     let mut group = c.benchmark_group("warm_load");
     group.sample_size(10);

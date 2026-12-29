@@ -29,7 +29,7 @@ const CACHE_TTL_SECS: i64 = 3600;
 
 /// Bump when a `ModelPricing` field or the way the table is filled changes, so a
 /// cache written by another build is refetched instead of reused.
-const PRICING_CACHE_VERSION: u32 = 4;
+pub const PRICING_CACHE_VERSION: u32 = 4;
 
 /// HTTP request timeout in seconds
 const REQUEST_TIMEOUT_SECS: u64 = 10;
