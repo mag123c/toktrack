@@ -2,6 +2,7 @@
 
 use crate::types::{PriceModifiers, Result, Speed, ToktrackError, UsageEntry};
 use chrono::{DateTime, Utc};
+use memchr::memmem::Finder;
 use serde::Deserialize;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -9,7 +10,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use super::CLIParser;
+use super::{read_line, CLIParser, LOG_BUFFER_SIZE};
 
 /// Claude Code JSONL line structure (assistant messages with usage)
 #[derive(Deserialize)]
@@ -248,7 +249,8 @@ impl CLIParser for ClaudeCodeParser {
 
     fn parse_file(&self, path: &Path) -> Result<Vec<UsageEntry>> {
         let file = File::open(path).map_err(ToktrackError::Io)?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(LOG_BUFFER_SIZE, file);
+        let usage_key = Finder::new(b"\"usage\"");
         let mut entries = Vec::new();
 
         // `cwd` follows every `cd`, and subagents start wherever the parent
@@ -258,22 +260,19 @@ impl CLIParser for ClaudeCodeParser {
         // transcript's own first `cwd`.
         let mut launch = parent_transcript(path).and_then(|parent| launch_project(&parent));
 
-        for line_result in reader.lines() {
-            let line = match line_result {
-                Ok(l) => l,
-                Err(_) => continue, // Skip lines with read errors
-            };
+        let mut line = Vec::new();
+        while read_line(&mut reader, &mut line).map_err(ToktrackError::Io)? {
+            if launch.is_none() {
+                launch = std::str::from_utf8(&line).ok().and_then(line_project);
+            }
 
-            if line.is_empty() {
+            // Most of a transcript is tool output. Only lines with a `usage` key
+            // can become an entry, so the rest is not worth parsing.
+            if usage_key.find(&line).is_none() {
                 continue;
             }
 
-            if launch.is_none() {
-                launch = line_project(&line);
-            }
-
-            let mut line_bytes = line.into_bytes();
-            if let Some(mut entry) = self.parse_line(&mut line_bytes) {
+            if let Some(mut entry) = self.parse_line(&mut line) {
                 if launch.is_some() {
                     entry.project.clone_from(&launch);
                 }
@@ -347,6 +346,64 @@ mod tests {
         assert_eq!(e.reasoning_tokens, 0); // folded into output by Anthropic
         assert_eq!(e.reported_total_tokens, None);
         assert_eq!(e.cost_usd, None); // modern logs omit costUSD → LiteLLM-calculated
+    }
+
+    #[test]
+    fn test_parse_file_reads_usage_between_other_lines() {
+        let usage = |id: &str| {
+            format!(
+                r#"{{"timestamp":"2026-05-20T10:00:00Z","requestId":"req-{id}","cwd":"/work/sub","message":{{"id":"msg-{id}","model":"claude-opus-4-1-20250805","usage":{{"input_tokens":10,"output_tokens":7}}}}}}"#
+            )
+        };
+        // Tool output quoting a usage object, a line that is not UTF-8, and a
+        // last line without a line ending.
+        let mut log = Vec::new();
+        for line in [
+            br#"{"type":"user","cwd":"/work/demo","message":{"content":"{\"usage\":{\"input_tokens\":1}}"}}"#.to_vec(),
+            usage("a").into_bytes(),
+            [&usage("bad").as_bytes()[..usage("bad").len() - 1], b",\"note\":\"\xff\"}"].concat(),
+            Vec::new(),
+            [usage("b").as_bytes(), b"\r"].concat(),
+            br#"{"type":"user","message":{"content":"no usage key"}}"#.to_vec(),
+        ] {
+            log.extend(line);
+            log.push(b'\n');
+        }
+        log.extend(usage("c").into_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, log).unwrap();
+
+        let entries = ClaudeCodeParser::with_data_dir(dir.path().to_path_buf())
+            .parse_file(&path)
+            .unwrap();
+
+        let got: Vec<_> = entries
+            .iter()
+            .map(|e| (e.message_id.as_deref().unwrap(), e.project.as_deref()))
+            .collect();
+        let project = Some("/work/demo");
+        assert_eq!(
+            got,
+            [("msg-a", project), ("msg-b", project), ("msg-c", project)]
+        );
+    }
+
+    #[test]
+    fn test_unreadable_log_does_not_stop_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("folder.jsonl")).unwrap();
+        std::fs::copy(
+            fixture_path("claude-sample.jsonl"),
+            dir.path().join("session.jsonl"),
+        )
+        .unwrap();
+
+        let entries = ClaudeCodeParser::with_data_dir(dir.path().to_path_buf())
+            .parse_all()
+            .unwrap();
+
+        assert_eq!(entries.len(), 4);
     }
 
     #[test]

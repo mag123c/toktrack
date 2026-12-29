@@ -12,7 +12,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::CLIParser;
+use super::{read_line, CLIParser, LOG_BUFFER_SIZE};
 
 /// Codex compresses rollouts it has not touched for about a week, in place, to
 /// `<name>.jsonl.zst`.
@@ -89,19 +89,58 @@ impl<R: BufRead> Read for ZstdFrames<R> {
     }
 }
 
-/// Decoding failures use `ErrorKind::Other` so `parse_file` can tell them
-/// from a single non-UTF-8 line (`InvalidData`), which it skips.
 fn zstd_error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("zstd: {e}"))
 }
 
 /// Open a rollout, transparently decompressing `.jsonl.zst`.
 fn open_rollout(path: &Path) -> io::Result<Box<dyn BufRead>> {
-    let reader = BufReader::new(File::open(path)?);
+    let reader = BufReader::with_capacity(LOG_BUFFER_SIZE, File::open(path)?);
     if is_zst(path) {
-        Ok(Box::new(BufReader::new(ZstdFrames::new(reader)?)))
+        let frames = ZstdFrames::new(reader)?;
+        Ok(Box::new(BufReader::with_capacity(LOG_BUFFER_SIZE, frames)))
     } else {
         Ok(Box::new(reader))
+    }
+}
+
+/// Split `bytes`, which start inside a JSON string, at the end of that string.
+/// None when the string holds an escape, so its raw bytes are not its value.
+fn split_json_string(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = bytes.iter().position(|b| matches!(b, b'"' | b'\\'))?;
+    (bytes[end] == b'"').then(|| (&bytes[..end], &bytes[end + 1..]))
+}
+
+/// The line type, and for `event_msg` the payload type, read from the front of
+/// a line laid out the way Codex writes it. None for any other layout.
+fn leading_types(line: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    let (_, mut rest) = split_json_string(line.strip_prefix(br#"{"timestamp":""#)?)?;
+    if let Some(ordinal) = rest.strip_prefix(br#","ordinal":"#) {
+        let digits = ordinal.iter().take_while(|b| b.is_ascii_digit()).count();
+        rest = &ordinal[digits..];
+    }
+    let (line_type, rest) = split_json_string(rest.strip_prefix(br#","type":""#)?)?;
+    if line_type != b"event_msg" {
+        return Some((line_type, None));
+    }
+    let (event, _) = split_json_string(rest.strip_prefix(br#","payload":{"type":""#)?)?;
+    Some((line_type, Some(event)))
+}
+
+/// Whether `parse_line` could read anything from this line. Nearly all of a
+/// rollout is messages and tool output, which the front of the line already
+/// rules out. A line laid out differently is always parsed.
+fn may_matter(line: &[u8]) -> bool {
+    match leading_types(line) {
+        Some((b"event_msg", Some(event))) => matches!(
+            event,
+            b"task_started" | b"thread_settings_applied" | b"token_count"
+        ),
+        Some((line_type, _)) => matches!(
+            line_type,
+            b"turn_context" | b"session_meta" | b"token_usage_record"
+        ),
+        None => true,
     }
 }
 
@@ -585,7 +624,7 @@ impl CodexParser {
     /// Parse one rollout: its entries (keyed by the session that wrote them),
     /// its fork links (`session id -> forked_from_id`), and its own session id.
     fn parse_rollout(&self, path: &Path) -> Result<ParsedRollout> {
-        let reader = open_rollout(path).map_err(ToktrackError::Io)?;
+        let mut reader = open_rollout(path).map_err(ToktrackError::Io)?;
         let mut entries: Vec<UsageEntry> = Vec::new();
         let mut current_model: Option<String> = None;
         // A running turn keeps the tier it started with; the tier chosen last
@@ -609,21 +648,13 @@ impl CodexParser {
         // usage at all, and after a cut-off response it repeats the previous `last`.
         let mut pending_record: Option<CodexTokenUsage> = None;
 
-        for line_result in reader.lines() {
-            let line = match line_result {
-                Ok(l) => l,
-                // A non-UTF-8 line is skipped; any other read error (e.g. a
-                // corrupt .zst) would repeat forever, so fail the file instead.
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
-                Err(e) => return Err(ToktrackError::Io(e)),
-            };
-
-            if line.is_empty() {
+        let mut line = Vec::new();
+        while read_line(&mut reader, &mut line).map_err(ToktrackError::Io)? {
+            if !may_matter(&line) {
                 continue;
             }
 
-            let mut line_bytes = line.into_bytes();
-            match self.parse_line(&mut line_bytes) {
+            match self.parse_line(&mut line) {
                 ParseResult::Skip => {}
                 ParseResult::TurnStarted => {
                     speed = chosen_speed.unwrap_or(speed);
@@ -769,6 +800,61 @@ impl CodexParser {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn test_may_matter_skips_only_lines_the_parser_ignores() {
+        let ts = r#""timestamp":"2026-12-28T05:55:25.487Z""#;
+        for skipped in [
+            r#","type":"response_item","payload":{"type":"token_count"}}"#,
+            r#","ordinal":12,"type":"response_item","payload":{"type":"message"}}"#,
+            r#","ordinal":12,"type":"event_msg","payload":{"type":"item_completed"}}"#,
+            r#","type":"compacted","payload":{}}"#,
+        ] {
+            assert!(
+                !may_matter(format!("{{{ts}{skipped}").as_bytes()),
+                "{skipped}"
+            );
+        }
+        for parsed in [
+            r#","type":"session_meta","payload":{"id":"s"}}"#,
+            r#","ordinal":0,"type":"turn_context","payload":{"model":"m"}}"#,
+            r#","ordinal":3,"type":"token_usage_record","payload":{"usage":{}}}"#,
+            r#","type":"event_msg","payload":{"type":"task_started"}}"#,
+            r#","type":"event_msg","payload":{"type":"thread_settings_applied"}}"#,
+            r#","ordinal":7,"type":"event_msg","payload":{"type":"token_count"}}"#,
+            // Layouts Codex does not write today.
+            r#","type":"event_msg","payload":{"info":{},"type":"token_count"}}"#,
+            r#","payload":{"type":"token_count"},"type":"event_msg"}"#,
+            r#", "type": "event_msg", "payload": {"type": "token_count"}}"#,
+            r#","type":"event\u005fmsg","payload":{"type":"token_count"}}"#,
+        ] {
+            assert!(may_matter(format!("{{{ts}{parsed}").as_bytes()), "{parsed}");
+        }
+        assert!(may_matter(br#"{"type":"event_msg","timestamp":"t"}"#));
+    }
+
+    #[test]
+    fn test_line_that_is_not_utf8_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-s.jsonl");
+        let mut log = concat!(
+            r#"{"timestamp":"2026-09-20T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":"#,
+            r#"{"total_token_usage":{"input_tokens":9,"output_tokens":9}},"note":""#
+        )
+        .as_bytes()
+        .to_vec();
+        log.extend(b"\xff\"}}\n");
+        log.extend(std::fs::read(fixture_path("multi-turn-session.jsonl")).unwrap());
+        std::fs::write(&path, log).unwrap();
+        let parser = CodexParser::with_data_dir(dir.path().to_path_buf());
+
+        assert_eq!(
+            parser.parse_file(&path).unwrap(),
+            parser
+                .parse_file(&fixture_path("multi-turn-session.jsonl"))
+                .unwrap()
+        );
+    }
 
     // ---- compressed rollouts (.jsonl.zst) ----
 

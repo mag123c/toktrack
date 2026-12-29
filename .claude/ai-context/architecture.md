@@ -89,6 +89,7 @@ trait CLIParser: Send + Sync {
 | Zero-copy serde | `&'a str` borrowed, no String alloc | ~1.0 GiB/s |
 | In-place buffer | `&mut [u8]` to simd-json | |
 | SIMD parsing | simd-json AVX2/NEON | |
+| Line filter | Claude: only lines with a `"usage"` key are parsed; Codex: line and event type are read from the front of the line (`may_matter`), any other layout is parsed in full | |
 | rayon parallel | `parse_all()` file-level parallel | ~3.0 GiB/s |
 
 ## Cache (~/.toktrack/)
