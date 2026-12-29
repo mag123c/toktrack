@@ -284,8 +284,8 @@ existing snapshot/cache for that remote.
 > request is billed at the higher rates. GitHub Copilot CLI and Grok CLI log only the total of several
 > requests, so their usage always gets the base rates. A model LiteLLM has no price for shows `?`
 > instead of a cost, so a $0 row is never mistaken for free usage. In `daily`, `weekly` and `monthly`
-> `--json`, `has_unpriced_usage: true` marks a model with usage that has no cost counted, because its
-> price is unknown or it is free.
+> `--json`, `has_unpriced_usage: true` marks a model with usage that has no cost counted: its price is
+> unknown, it is free, or the CLI itself logged $0, as OpenCode can for usage covered by a subscription.
 
 > Codex service tier costs follow the `thread_settings_applied.thread_settings.service_tier`
 > snapshots a session recorded: `priority` (and legacy `fast`), `ultrafast` and `flex` are each

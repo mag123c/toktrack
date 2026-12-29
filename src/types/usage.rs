@@ -337,8 +337,8 @@ impl ModelUsage {
             .saturating_add(self.reasoning_tokens)
     }
 
-    /// Tokens were counted but no cost came out: either no price is known for
-    /// the model or it is free.
+    /// Tokens were counted but no cost came out: no price is known for the
+    /// model, it is free, or the source itself logged $0.
     pub fn is_unpriced(&self) -> bool {
         self.total_tokens() > 0 && self.cost_usd == 0.0
     }
