@@ -294,6 +294,7 @@ export CLAUDE_CONFIG_DIR="/path/to/.claude"
 ~/.toktrack/
 ├── cache/
 │   ├── claude-code_daily.json   # 일별 비용 요약
+│   ├── claude-code_progress.jsonl # 로그별로 읽은 위치, 지워도 안전
 │   ├── codex_daily.json
 │   ├── codex@devbox_daily.json
 │   ├── gemini_daily.json

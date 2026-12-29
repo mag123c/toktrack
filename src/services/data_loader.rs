@@ -167,7 +167,11 @@ impl DataLoaderService {
                 // days are final: re-parse fully.
                 if let Some(last_run) = cache_service.last_run_date(&source.id) {
                     let recompute_start = warm_path_recompute_start(last_run, yesterday);
-                    match parser.parse_recent_files(warm_path_since(recompute_start)) {
+                    let progress = cache_service.progress_file(&source.id);
+                    match parser.parse_recent_files_with_progress(
+                        warm_path_since(recompute_start),
+                        &progress,
+                    ) {
                         Ok(e) => {
                             if needs_full_reparse(
                                 parser.retroactive_reconciliation(),
@@ -1466,6 +1470,56 @@ mod tests {
             cache_service: Some(DailySummaryCacheService::with_cache_dir(cache_dir)),
             pricing: PricingService::from_cache_only_with_path(&pricing_path.to_path_buf()),
         }
+    }
+
+    #[test]
+    fn test_warm_load_resumed_from_progress_equals_one_without() {
+        let today = Local::now().date_naive();
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let cache_dir = temp.path().join("cache");
+        let rollout = sessions.join("a.jsonl");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(
+            &rollout,
+            codex_rollout(&[(today, (100, 0, 10), (100, 0, 10))]) + "\n",
+        )
+        .unwrap();
+        let loader = make_codex_loader(
+            sessions,
+            cache_dir.clone(),
+            &temp.path().join("pricing.json"),
+            false,
+        );
+        let daily_cache = || {
+            let path = cache_dir.join("codex_daily.json");
+            let mut cache: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            cache.as_object_mut().unwrap().remove("updated_at");
+            cache
+        };
+        let progress = cache_dir.join("codex_progress.jsonl");
+
+        loader.load().unwrap(); // cold: builds the daily cache
+        loader.load().unwrap(); // warm: saves progress
+        assert!(progress.exists());
+
+        let turn = codex_rollout(&[(today, (300, 0, 30), (200, 0, 20))]);
+        let appended = std::fs::read_to_string(&rollout).unwrap() + turn.lines().last().unwrap();
+        std::fs::write(&rollout, appended + "\n").unwrap();
+
+        let resumed = loader.load().unwrap();
+        let resumed_cache = daily_cache();
+        std::fs::remove_file(&progress).unwrap();
+        let full = loader.load().unwrap();
+
+        assert_eq!(day_tokens(&resumed.summaries, today), 330);
+        assert_eq!(
+            serde_json::to_value(&resumed.summaries).unwrap(),
+            serde_json::to_value(&full.summaries).unwrap()
+        );
+        assert_eq!(resumed_cache, daily_cache());
     }
 
     #[test]

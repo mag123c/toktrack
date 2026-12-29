@@ -1,10 +1,9 @@
 //! Codex CLI JSONL parser
 
-use crate::types::{PriceModifiers, Result, Speed, ToktrackError, UsageEntry};
+use crate::types::{PriceModifiers, Result, Speed, UsageEntry};
 use chrono::{DateTime, Utc};
-use rayon::prelude::*;
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
@@ -12,7 +11,8 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{read_line, CLIParser, LOG_BUFFER_SIZE};
+use super::progress::{read_whole, FileState, ProgressStore};
+use super::{modified_since, CLIParser, ProgressFile, LOG_BUFFER_SIZE};
 
 /// Codex compresses rollouts it has not touched for about a week, in place, to
 /// `<name>.jsonl.zst`.
@@ -93,15 +93,11 @@ fn zstd_error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("zstd: {e}"))
 }
 
-/// Open a rollout, transparently decompressing `.jsonl.zst`.
-fn open_rollout(path: &Path) -> io::Result<Box<dyn BufRead>> {
+/// Open a `.jsonl.zst` rollout for reading its decompressed lines.
+fn open_zst_rollout(path: &Path) -> io::Result<Box<dyn BufRead>> {
     let reader = BufReader::with_capacity(LOG_BUFFER_SIZE, File::open(path)?);
-    if is_zst(path) {
-        let frames = ZstdFrames::new(reader)?;
-        Ok(Box::new(BufReader::with_capacity(LOG_BUFFER_SIZE, frames)))
-    } else {
-        Ok(Box::new(reader))
-    }
+    let frames = ZstdFrames::new(reader)?;
+    Ok(Box::new(BufReader::with_capacity(LOG_BUFFER_SIZE, frames)))
 }
 
 /// Split `bytes`, which start inside a JSON string, at the end of that string.
@@ -188,7 +184,7 @@ struct CodexInfo {
     last_token_usage: Option<CodexTokenUsage>,
 }
 
-#[derive(Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 struct CodexTokenUsage {
     input_tokens: u64,
     output_tokens: u64,
@@ -275,7 +271,7 @@ impl CodexParser {
     }
 
     /// Parse a single JSONL line
-    fn parse_line(&self, line: &mut [u8]) -> ParseResult {
+    fn parse_line(line: &mut [u8]) -> ParseResult {
         if line.is_empty() {
             return ParseResult::Skip;
         }
@@ -467,68 +463,19 @@ impl CLIParser for CodexParser {
     }
 
     fn parse_file(&self, path: &Path) -> Result<Vec<UsageEntry>> {
-        Ok(self.parse_rollout(path)?.entries)
+        Ok(read_whole::<Rollout>(path)?.entries)
     }
 
-    /// Parse recently modified rollouts and pull in only the older ancestor
-    /// rollouts referenced via `forked_from_id` so fork replays collapse onto
-    /// their originals without widening the warm-path window for unrelated
-    /// sessions.
     fn parse_recent_files(&self, since: SystemTime) -> Result<Vec<UsageEntry>> {
-        let (recent, older): (Vec<PathBuf>, Vec<PathBuf>) =
-            self.collect_files().into_iter().partition(|f| {
-                f.metadata()
-                    .and_then(|m| m.modified())
-                    .map(|mtime| mtime >= since)
-                    .unwrap_or(true)
-            });
+        Ok(self.read_recent(since, ProgressStore::in_memory()))
+    }
 
-        let mut entries = Vec::new();
-        let mut parent_of: HashMap<String, String> = HashMap::new();
-        let mut parsed_sessions: HashSet<String> = HashSet::new();
-        merge_parsed(
-            self.parse_rollouts(&recent),
-            &mut entries,
-            &mut parent_of,
-            &mut parsed_sessions,
-        );
-
-        let mut searched_parents: HashSet<String> = HashSet::new();
-        let mut loaded_older: HashSet<usize> = HashSet::new();
-        loop {
-            let missing: Vec<String> = parent_of
-                .values()
-                .filter(|parent| {
-                    !parsed_sessions.contains(*parent) && !searched_parents.contains(*parent)
-                })
-                .cloned()
-                .collect();
-            if missing.is_empty() {
-                break;
-            }
-            searched_parents.extend(missing.iter().cloned());
-
-            let mut to_load = Vec::new();
-            for (idx, path) in older.iter().enumerate() {
-                if !loaded_older.contains(&idx)
-                    && missing.iter().any(|id| rollout_matches_session(path, id))
-                {
-                    loaded_older.insert(idx);
-                    to_load.push(path.clone());
-                }
-            }
-            if to_load.is_empty() {
-                break;
-            }
-            merge_parsed(
-                self.parse_rollouts(&to_load),
-                &mut entries,
-                &mut parent_of,
-                &mut parsed_sessions,
-            );
-        }
-
-        Ok(finalize_fork_dedup(entries, &parent_of))
+    fn parse_recent_files_with_progress(
+        &self,
+        since: SystemTime,
+        progress: &ProgressFile,
+    ) -> Result<Vec<UsageEntry>> {
+        Ok(self.read_recent(since, ProgressStore::load(progress)))
     }
 
     /// Collapse fork replays across files. A fork replays its parent's
@@ -537,43 +484,34 @@ impl CLIParser for CodexParser {
     /// fork tree: a replay then collides with the original however deep the
     /// chain is, and the earliest copy wins.
     fn parse_and_dedup(&self, files: &[PathBuf]) -> Result<Vec<UsageEntry>> {
-        let mut entries = Vec::new();
+        let mut store = ProgressStore::<Rollout>::in_memory();
         let mut parent_of: HashMap<String, String> = HashMap::new();
         let mut parsed_sessions: HashSet<String> = HashSet::new();
-        merge_parsed(
-            self.parse_rollouts(files),
-            &mut entries,
-            &mut parent_of,
-            &mut parsed_sessions,
-        );
-        Ok(finalize_fork_dedup(entries, &parent_of))
+        merge_links(store.read(files), &mut parent_of, &mut parsed_sessions);
+        Ok(finalize_fork_dedup(entries_of(store), &parent_of))
     }
 }
 
 /// Fork links of one rollout: `(session id, forked_from_id)`.
 type ForkEdges = Vec<(String, String)>;
 
-struct ParsedRollout {
-    entries: Vec<UsageEntry>,
-    edges: ForkEdges,
-    /// First `session_meta.id` in the file (the rollout's own session, not a
-    /// replayed parent's `session_meta`).
-    primary_session: Option<String>,
-}
-
-fn merge_parsed(
-    parsed: Vec<ParsedRollout>,
-    entries: &mut Vec<UsageEntry>,
+fn merge_links<'a>(
+    rollouts: impl Iterator<Item = &'a Rollout>,
     parent_of: &mut HashMap<String, String>,
     parsed_sessions: &mut HashSet<String>,
 ) {
-    for rollout in parsed {
-        if let Some(id) = rollout.primary_session {
-            parsed_sessions.insert(id);
+    for rollout in rollouts {
+        if let Some(id) = &rollout.primary_session {
+            parsed_sessions.insert(id.clone());
         }
-        parent_of.extend(rollout.edges);
-        entries.extend(rollout.entries);
+        parent_of.extend(rollout.fork_edges.iter().cloned());
     }
+}
+
+/// Finish the store and take the entries, which are then free to be rewritten:
+/// what was to be kept is already saved.
+fn entries_of(store: ProgressStore<Rollout>) -> Vec<UsageEntry> {
+    store.finish().into_iter().flat_map(|r| r.entries).collect()
 }
 
 fn finalize_fork_dedup(
@@ -608,191 +546,227 @@ fn fork_root(parent_of: &HashMap<String, String>, mut id: String) -> String {
 }
 
 impl CodexParser {
-    fn parse_rollouts(&self, files: &[PathBuf]) -> Vec<ParsedRollout> {
-        files
-            .par_iter()
-            .filter_map(|f| match self.parse_rollout(f) {
-                Ok(parsed) => Some(parsed),
-                Err(e) => {
-                    eprintln!("[toktrack] Warning: Failed to parse {:?}: {}", f, e);
-                    None
-                }
-            })
-            .collect()
-    }
+    /// Parse recently modified rollouts and pull in only the older ancestor
+    /// rollouts referenced via `forked_from_id` so fork replays collapse onto
+    /// their originals without widening the warm-path window for unrelated
+    /// sessions.
+    fn read_recent(&self, since: SystemTime, mut store: ProgressStore<Rollout>) -> Vec<UsageEntry> {
+        let (recent, older): (Vec<PathBuf>, Vec<PathBuf>) = self
+            .collect_files()
+            .into_iter()
+            .partition(|f| modified_since(f, since));
 
-    /// Parse one rollout: its entries (keyed by the session that wrote them),
-    /// its fork links (`session id -> forked_from_id`), and its own session id.
-    fn parse_rollout(&self, path: &Path) -> Result<ParsedRollout> {
-        let mut reader = open_rollout(path).map_err(ToktrackError::Io)?;
-        let mut entries: Vec<UsageEntry> = Vec::new();
-        let mut current_model: Option<String> = None;
-        // A running turn keeps the tier it started with; the tier chosen last
-        // applies from the next turn.
-        let mut speed = Speed::Standard;
-        let mut chosen_speed: Option<Speed> = None;
-        let mut in_turn = false;
-        let mut primary_session: Option<String> = None;
-        let mut session_id: Option<String> = None;
-        let mut fork_edges: ForkEdges = Vec::new();
-        let mut current_provider: Option<String> = None;
-        let mut current_project: Option<String> = None;
-        let mut prev_totals = CodexTokenUsage::default();
-        // Codex re-emits the same token_count event (byte-identical total AND
-        // last usage) within one response, so consecutive identical snapshots
-        // must collapse. Both fields key the identity: `last` alone would also
-        // drop a turn whose `total` genuinely advanced while `last` repeated.
-        let mut prev_key: Option<(u64, u64, u64, u64, u64, u64)> = None;
-        // Newer Codex logs each request's usage just before its token_count. The
-        // record is authoritative: after a compaction the token_count reports no
-        // usage at all, and after a cut-off response it repeats the previous `last`.
-        let mut pending_record: Option<CodexTokenUsage> = None;
+        let mut parent_of: HashMap<String, String> = HashMap::new();
+        let mut parsed_sessions: HashSet<String> = HashSet::new();
+        merge_links(store.read(&recent), &mut parent_of, &mut parsed_sessions);
 
-        let mut line = Vec::new();
-        while read_line(&mut reader, &mut line).map_err(ToktrackError::Io)? {
-            if !may_matter(&line) {
-                continue;
+        let mut searched_parents: HashSet<String> = HashSet::new();
+        let mut loaded_older: HashSet<usize> = HashSet::new();
+        loop {
+            let missing: Vec<String> = parent_of
+                .values()
+                .filter(|parent| {
+                    !parsed_sessions.contains(*parent) && !searched_parents.contains(*parent)
+                })
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                break;
             }
+            searched_parents.extend(missing.iter().cloned());
 
-            match self.parse_line(&mut line) {
-                ParseResult::Skip => {}
-                ParseResult::TurnStarted => {
-                    speed = chosen_speed.unwrap_or(speed);
-                    in_turn = true;
-                }
-                ParseResult::Speed(tier) => {
-                    // The first settings in a file are those of the running turn.
-                    if !in_turn || chosen_speed.is_none() {
-                        speed = tier;
-                    }
-                    chosen_speed = Some(tier);
-                }
-                ParseResult::TurnContext { model, cwd } => {
-                    if model.is_some() {
-                        current_model = model;
-                    }
-                    if cwd.is_some() {
-                        current_project = cwd;
-                    }
-                }
-                ParseResult::SessionMeta {
-                    id,
-                    forked_from_id: meta_forked_from_id,
-                    provider,
-                    cwd,
-                } => {
-                    if let (Some(id), Some(parent)) = (&id, meta_forked_from_id) {
-                        fork_edges.push((id.clone(), parent));
-                    }
-                    if let Some(id) = id {
-                        if primary_session.is_none() {
-                            primary_session = Some(id.clone());
-                        }
-                        session_id = Some(id);
-                    }
-                    // Replace unconditionally: if a later session_meta lacks
-                    // model_provider_id, the previous provider must NOT stick —
-                    // sticking would silently misattribute billing.
-                    current_provider = provider;
-                    if cwd.is_some() {
-                        current_project = cwd;
-                    }
-                    // Re-emission identity is scoped to one session.
-                    prev_key = None;
-                    pending_record = None;
-                }
-                ParseResult::UsageRecord(usage) => pending_record = Some(usage),
-                ParseResult::TokenCount(data) => {
-                    // Collapse byte-identical re-emissions before anything else.
-                    // Identity is (total, last); a repeat of `last` with an
-                    // advancing `total` is a distinct turn and must survive.
-                    let key = data.last.as_ref().map(|l| {
-                        (
-                            data.total.input_tokens,
-                            data.total.output_tokens,
-                            data.total.cached_input_tokens,
-                            l.input_tokens,
-                            l.output_tokens,
-                            l.cached_input_tokens,
-                        )
-                    });
-                    if key.is_some() && prev_key == key {
-                        prev_totals = data.total;
-                        continue;
-                    }
-                    // An event without `last` has no identity; letting it
-                    // overwrite the key would let the next re-emission through.
-                    if key.is_some() {
-                        prev_key = key;
-                    }
-
-                    // Compute delta: prefer last_token_usage, fallback to diff
-                    let delta = data.last.unwrap_or_else(|| data.total.since(&prev_totals));
-                    prev_totals = data.total.clone();
-
-                    let usage = pending_record.take().unwrap_or_else(|| delta.clone());
-                    if usage.is_empty() {
-                        continue;
-                    }
-
-                    // Normalize: input_tokens = non-cached only (Claude convention).
-                    // Cache writes are part of the input, so they never add to it.
-                    let uncached = usage.input_tokens.saturating_sub(usage.cached_input_tokens);
-                    let cache_write = usage.cache_write_input_tokens.min(uncached);
-
-                    // Snapshot identity (total + delta). `parse_and_dedup` scopes
-                    // it to the fork tree's root session, so a fork's replay of
-                    // its parent's events collides with the originals. A replay has
-                    // no usage records, so the key uses the event's own delta, unless
-                    // that is empty: such a replay is skipped above, and only the
-                    // record tells apart compactions of two forks at the same total.
-                    let key = if delta.is_empty() { &usage } else { &delta };
-                    let dedup_key = format!(
-                        "codex:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-                        data.total.input_tokens,
-                        data.total.cached_input_tokens,
-                        data.total.output_tokens,
-                        data.total.reasoning_output_tokens,
-                        data.total.total_tokens,
-                        key.input_tokens,
-                        key.cached_input_tokens,
-                        key.output_tokens,
-                        delta.reasoning_output_tokens
-                    );
-
-                    entries.push(UsageEntry {
-                        price_modifiers: PriceModifiers {
-                            speed,
-                            us_only: false,
-                        },
-                        timestamp: data.timestamp,
-                        model: current_model.clone(),
-                        input_tokens: uncached - cache_write,
-                        output_tokens: usage.output_tokens,
-                        cache_read_tokens: usage.cached_input_tokens,
-                        cache_creation_tokens: cache_write,
-                        reasoning_tokens: 0,
-                        cache_creation_5m_tokens: 0,
-                        cache_creation_1h_tokens: 0,
-                        web_search_requests: 0,
-                        web_fetch_requests: 0,
-                        reported_total_tokens: None,
-                        cost_usd: None,
-                        message_id: session_id.clone(),
-                        request_id: Some(dedup_key),
-                        source: Some("codex".into()),
-                        provider: current_provider.clone(),
-                        project: current_project.clone(),
-                    });
+            let mut to_load = Vec::new();
+            for (idx, path) in older.iter().enumerate() {
+                if !loaded_older.contains(&idx)
+                    && missing.iter().any(|id| rollout_matches_session(path, id))
+                {
+                    loaded_older.insert(idx);
+                    to_load.push(path.clone());
                 }
             }
+            if to_load.is_empty() {
+                break;
+            }
+            merge_links(store.read(&to_load), &mut parent_of, &mut parsed_sessions);
         }
 
-        Ok(ParsedRollout {
-            entries,
-            edges: fork_edges,
-            primary_session,
-        })
+        finalize_fork_dedup(entries_of(store), &parent_of)
+    }
+}
+
+/// What one rollout has said so far.
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Rollout {
+    entries: Vec<UsageEntry>,
+    current_model: Option<String>,
+    // A running turn keeps the tier it started with; the tier chosen last
+    // applies from the next turn.
+    speed: Speed,
+    chosen_speed: Option<Speed>,
+    in_turn: bool,
+    /// First `session_meta.id` in the file (the rollout's own session, not a
+    /// replayed parent's `session_meta`).
+    primary_session: Option<String>,
+    session_id: Option<String>,
+    fork_edges: ForkEdges,
+    current_provider: Option<String>,
+    current_project: Option<String>,
+    prev_totals: CodexTokenUsage,
+    // Codex re-emits the same token_count event (byte-identical total AND
+    // last usage) within one response, so consecutive identical snapshots
+    // must collapse. Both fields key the identity: `last` alone would also
+    // drop a turn whose `total` genuinely advanced while `last` repeated.
+    prev_key: Option<(u64, u64, u64, u64, u64, u64)>,
+    // Newer Codex logs each request's usage just before its token_count. The
+    // record is authoritative: after a compaction the token_count reports no
+    // usage at all, and after a cut-off response it repeats the previous `last`.
+    pending_record: Option<CodexTokenUsage>,
+}
+
+impl FileState for Rollout {
+    fn open_compressed(path: &Path) -> Option<io::Result<Box<dyn BufRead>>> {
+        is_zst(path).then(|| open_zst_rollout(path))
+    }
+
+    fn apply_line(&mut self, line: &mut Vec<u8>) {
+        if !may_matter(line) {
+            return;
+        }
+
+        match CodexParser::parse_line(line) {
+            ParseResult::Skip => {}
+            ParseResult::TurnStarted => {
+                self.speed = self.chosen_speed.unwrap_or(self.speed);
+                self.in_turn = true;
+            }
+            ParseResult::Speed(tier) => {
+                // The first settings in a file are those of the running turn.
+                if !self.in_turn || self.chosen_speed.is_none() {
+                    self.speed = tier;
+                }
+                self.chosen_speed = Some(tier);
+            }
+            ParseResult::TurnContext { model, cwd } => {
+                if model.is_some() {
+                    self.current_model = model;
+                }
+                if cwd.is_some() {
+                    self.current_project = cwd;
+                }
+            }
+            ParseResult::SessionMeta {
+                id,
+                forked_from_id: meta_forked_from_id,
+                provider,
+                cwd,
+            } => {
+                if let (Some(id), Some(parent)) = (&id, meta_forked_from_id) {
+                    self.fork_edges.push((id.clone(), parent));
+                }
+                if let Some(id) = id {
+                    if self.primary_session.is_none() {
+                        self.primary_session = Some(id.clone());
+                    }
+                    self.session_id = Some(id);
+                }
+                // Replace unconditionally: if a later session_meta lacks
+                // model_provider_id, the previous provider must NOT stick —
+                // sticking would silently misattribute billing.
+                self.current_provider = provider;
+                if cwd.is_some() {
+                    self.current_project = cwd;
+                }
+                // Re-emission identity is scoped to one session.
+                self.prev_key = None;
+                self.pending_record = None;
+            }
+            ParseResult::UsageRecord(usage) => self.pending_record = Some(usage),
+            ParseResult::TokenCount(data) => {
+                // Collapse byte-identical re-emissions before anything else.
+                // Identity is (total, last); a repeat of `last` with an
+                // advancing `total` is a distinct turn and must survive.
+                let key = data.last.as_ref().map(|l| {
+                    (
+                        data.total.input_tokens,
+                        data.total.output_tokens,
+                        data.total.cached_input_tokens,
+                        l.input_tokens,
+                        l.output_tokens,
+                        l.cached_input_tokens,
+                    )
+                });
+                if key.is_some() && self.prev_key == key {
+                    self.prev_totals = data.total;
+                    return;
+                }
+                // An event without `last` has no identity; letting it
+                // overwrite the key would let the next re-emission through.
+                if key.is_some() {
+                    self.prev_key = key;
+                }
+
+                // Compute delta: prefer last_token_usage, fallback to diff
+                let delta = data
+                    .last
+                    .unwrap_or_else(|| data.total.since(&self.prev_totals));
+                self.prev_totals = data.total.clone();
+
+                let usage = self.pending_record.take().unwrap_or_else(|| delta.clone());
+                if usage.is_empty() {
+                    return;
+                }
+
+                // Normalize: input_tokens = non-cached only (Claude convention).
+                // Cache writes are part of the input, so they never add to it.
+                let uncached = usage.input_tokens.saturating_sub(usage.cached_input_tokens);
+                let cache_write = usage.cache_write_input_tokens.min(uncached);
+
+                // Snapshot identity (total + delta). `parse_and_dedup` scopes
+                // it to the fork tree's root session, so a fork's replay of
+                // its parent's events collides with the originals. A replay has
+                // no usage records, so the key uses the event's own delta, unless
+                // that is empty: such a replay is skipped above, and only the
+                // record tells apart compactions of two forks at the same total.
+                let key = if delta.is_empty() { &usage } else { &delta };
+                let dedup_key = format!(
+                    "codex:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                    data.total.input_tokens,
+                    data.total.cached_input_tokens,
+                    data.total.output_tokens,
+                    data.total.reasoning_output_tokens,
+                    data.total.total_tokens,
+                    key.input_tokens,
+                    key.cached_input_tokens,
+                    key.output_tokens,
+                    delta.reasoning_output_tokens
+                );
+
+                self.entries.push(UsageEntry {
+                    price_modifiers: PriceModifiers {
+                        speed: self.speed,
+                        us_only: false,
+                    },
+                    timestamp: data.timestamp,
+                    model: self.current_model.clone(),
+                    input_tokens: uncached - cache_write,
+                    output_tokens: usage.output_tokens,
+                    cache_read_tokens: usage.cached_input_tokens,
+                    cache_creation_tokens: cache_write,
+                    reasoning_tokens: 0,
+                    cache_creation_5m_tokens: 0,
+                    cache_creation_1h_tokens: 0,
+                    web_search_requests: 0,
+                    web_fetch_requests: 0,
+                    reported_total_tokens: None,
+                    cost_usd: None,
+                    message_id: self.session_id.clone(),
+                    request_id: Some(dedup_key),
+                    source: Some("codex".into()),
+                    provider: self.current_provider.clone(),
+                    project: self.current_project.clone(),
+                });
+            }
+        }
     }
 }
 
