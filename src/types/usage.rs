@@ -197,9 +197,9 @@ pub struct DailySummary {
     ///
     /// `skip_serializing_if` keeps the key out of JSON when empty so the public
     /// `--json` schema is unchanged for days with no project data; the CLI also
-    /// strips populated maps from `--json` output (raw paths can include the OS
-    /// username) — see `cli::redact_project_paths`. The persistent cache still
-    /// retains the data because it serializes non-empty maps.
+    /// leaves populated maps out of `--json` output (raw paths can include the OS
+    /// username) — see `cli::usage_json`. The persistent cache still retains the
+    /// data because it serializes non-empty maps.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub projects: HashMap<String, ProjectUsage>,
 }
@@ -329,6 +329,20 @@ pub struct ModelUsage {
 }
 
 impl ModelUsage {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_creation_tokens)
+            .saturating_add(self.reasoning_tokens)
+    }
+
+    /// Tokens were counted but no cost came out: either no price is known for
+    /// the model or it is free.
+    pub fn is_unpriced(&self) -> bool {
+        self.total_tokens() > 0 && self.cost_usd == 0.0
+    }
+
     pub fn add(&mut self, entry: &UsageEntry, cost: f64) {
         self.input_tokens = self.input_tokens.saturating_add(entry.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(entry.output_tokens);

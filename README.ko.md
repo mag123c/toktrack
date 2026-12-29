@@ -92,6 +92,14 @@ brew tap mag123c/toktrack
 brew install toktrack
 ```
 
+### Arch Linux (AUR)
+
+```bash
+yay -S toktrack-bin
+```
+
+[`toktrack-bin`](https://aur.archlinux.org/packages/toktrack-bin)은 GitHub Releases의 바이너리를 설치합니다. 커뮤니티에서 관리하는 패키지라 새 버전이 npm과 Homebrew보다 늦게 올라올 수 있습니다.
+
 ### 소스에서 설치
 
 ```bash
@@ -213,6 +221,8 @@ zsh/bash/fish 몇 줄이면 됩니다 — **[셸 통합 가이드](docs/shell-in
 > 높은 단가로 계산합니다. GitHub Copilot CLI와 Grok CLI 로그에는 여러 요청의 합계만 있어 항상 기본 단가로
 > 계산합니다.
 > LiteLLM에 가격이 없는 모델은 비용 자리에 `?`가 떠서 $0을 무료 사용으로 오해하지 않게 합니다.
+> `daily`, `weekly`, `monthly`의 `--json` 출력에서는 가격을 모르거나 무료라서 비용이 잡히지 않은 사용량이
+> 있는 모델에 `has_unpriced_usage: true`가 붙습니다.
 
 > Codex의 등급별 비용은 세션에 기록된 `thread_settings_applied.thread_settings.service_tier`
 > 스냅샷을 따릅니다. `priority`(와 구버전 값 `fast`), `ultrafast`, `flex`는 각각 그 등급의 공개 단가로

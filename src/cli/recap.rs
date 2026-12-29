@@ -10,7 +10,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use serde::Serialize;
 
 use crate::services::data_loader::LoadResult;
-use crate::services::recap::{day_has_unpriced_usage, is_local_source, model_tokens, token_total};
+use crate::services::recap::{day_has_unpriced_usage, is_local_source, token_total};
 use crate::services::{display_name, normalize_model_name, DataLoaderService, RemoteOptions};
 use crate::types::{Result, ToktrackError};
 
@@ -129,7 +129,7 @@ fn build_data(year: i32, end: NaiveDate, loaded: &LoadResult) -> RecapData {
             any_unpriced_usage = true;
         }
         for (key, usage) in &day.models {
-            let tokens = model_tokens(usage);
+            let tokens = usage.total_tokens();
             if tokens == 0 {
                 continue;
             }

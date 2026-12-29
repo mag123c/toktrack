@@ -166,6 +166,18 @@ impl Aggregator {
         result
     }
 
+    /// Date that [`Self::weekly`] files a day under: the Sunday starting its week.
+    pub fn week_start(date: chrono::NaiveDate) -> chrono::NaiveDate {
+        let days_from_sunday = date.weekday().num_days_from_sunday();
+        date.checked_sub_signed(chrono::Duration::days(days_from_sunday as i64))
+            .unwrap_or(date)
+    }
+
+    /// Date that [`Self::monthly`] files a day under: the first of its month.
+    pub fn month_start(date: chrono::NaiveDate) -> chrono::NaiveDate {
+        date.with_day(1).unwrap_or(date)
+    }
+
     /// Aggregate daily summaries into weekly summaries (Sunday-start weeks)
     pub fn weekly(daily_summaries: &[DailySummary]) -> Vec<DailySummary> {
         if daily_summaries.is_empty() {
@@ -175,11 +187,7 @@ impl Aggregator {
         let mut week_map: HashMap<chrono::NaiveDate, DailySummary> = HashMap::new();
 
         for summary in daily_summaries {
-            let days_from_sunday = summary.date.weekday().num_days_from_sunday();
-            let week_start = summary
-                .date
-                .checked_sub_signed(chrono::Duration::days(days_from_sunday as i64))
-                .unwrap_or(summary.date);
+            let week_start = Self::week_start(summary.date);
 
             let week_summary = week_map.entry(week_start).or_insert_with(|| DailySummary {
                 date: week_start,
@@ -214,8 +222,7 @@ impl Aggregator {
 
         for summary in daily_summaries {
             let key = (summary.date.year(), summary.date.month());
-            let month_start =
-                chrono::NaiveDate::from_ymd_opt(key.0, key.1, 1).unwrap_or(summary.date);
+            let month_start = Self::month_start(summary.date);
 
             let month_summary = month_map.entry(key).or_insert_with(|| DailySummary {
                 date: month_start,

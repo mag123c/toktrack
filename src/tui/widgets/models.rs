@@ -61,7 +61,7 @@ impl ModelsData {
                     name: name.clone(),
                     total_tokens,
                     cost_usd: usage.cost_usd,
-                    unpriced: total_tokens > 0 && usage.cost_usd == 0.0,
+                    unpriced: usage.is_unpriced(),
                 }
             })
             .filter(|m| m.total_tokens > 0)

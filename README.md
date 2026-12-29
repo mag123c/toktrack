@@ -96,6 +96,14 @@ brew tap mag123c/toktrack
 brew install toktrack
 ```
 
+### Arch Linux (AUR)
+
+```bash
+yay -S toktrack-bin
+```
+
+[`toktrack-bin`](https://aur.archlinux.org/packages/toktrack-bin) installs the binary from GitHub Releases. It is maintained by the community, so a new version can arrive later than on npm and Homebrew.
+
 ### From Source
 
 ```bash
@@ -275,7 +283,9 @@ existing snapshot/cache for that remote.
 > more for long prompts (Haiku 5.5 above 100K, Gemini and Grok above 200K, GPT above 272K), the whole
 > request is billed at the higher rates. GitHub Copilot CLI and Grok CLI log only the total of several
 > requests, so their usage always gets the base rates. A model LiteLLM has no price for shows `?`
-> instead of a cost, so a $0 row is never mistaken for free usage.
+> instead of a cost, so a $0 row is never mistaken for free usage. In `daily`, `weekly` and `monthly`
+> `--json`, `has_unpriced_usage: true` marks a model with usage that has no cost counted, because its
+> price is unknown or it is free.
 
 > Codex service tier costs follow the `thread_settings_applied.thread_settings.service_tier`
 > snapshots a session recorded: `priority` (and legacy `fast`), `ultrafast` and `flex` are each

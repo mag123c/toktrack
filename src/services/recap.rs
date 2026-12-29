@@ -107,20 +107,7 @@ pub(crate) fn token_total(day: &DailySummary) -> u64 {
 
 pub(crate) fn day_has_unpriced_usage(day: &DailySummary) -> bool {
     token_total(day) > 0
-        && (day.total_cost_usd == 0.0
-            || day
-                .models
-                .values()
-                .any(|model| model_tokens(model) > 0 && model.cost_usd == 0.0))
-}
-
-pub(crate) fn model_tokens(model: &ModelUsage) -> u64 {
-    model
-        .input_tokens
-        .saturating_add(model.output_tokens)
-        .saturating_add(model.cache_read_tokens)
-        .saturating_add(model.cache_creation_tokens)
-        .saturating_add(model.reasoning_tokens)
+        && (day.total_cost_usd == 0.0 || day.models.values().any(ModelUsage::is_unpriced))
 }
 
 pub(crate) fn is_local_source(source: &str) -> bool {
