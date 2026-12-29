@@ -76,6 +76,14 @@ brew tap mag123c/toktrack
 brew install toktrack
 ```
 
+### Arch Linux (AUR)
+
+```bash
+yay -S toktrack-bin
+```
+
+[`toktrack-bin`](https://aur.archlinux.org/packages/toktrack-bin) installs the binary from GitHub Releases. It is maintained by the community, so a new version can arrive later than on npm and Homebrew.
+
 ## Features
 
 - **Ultra-Fast Parsing** — simd-json + rayon parallel processing (~3 GiB/s throughput)
