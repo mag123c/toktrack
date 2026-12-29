@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.24.0](https://github.com/mag123c/toktrack/compare/v2.23.1...v2.24.0) (2026-12-29)
+
+
+### Features
+
+* **cli:** mark usage without a price in JSON output ([#335](https://github.com/mag123c/toktrack/issues/335)) ([e8c180d](https://github.com/mag123c/toktrack/commit/e8c180d19561dd62351341f402c537117a69971d))
+* **parser:** add omp token tracking ([#331](https://github.com/mag123c/toktrack/issues/331)) ([a42ec90](https://github.com/mag123c/toktrack/commit/a42ec9043891ebb82e018dfc77bf7eb1dcf54e97))
+
 ## [2.23.1](https://github.com/mag123c/toktrack/compare/v2.23.0...v2.23.1) (2026-12-27)
 
 
