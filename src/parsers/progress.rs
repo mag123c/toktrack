@@ -311,9 +311,13 @@ impl<S: FileState> ProgressStore<S> {
     pub fn finish(self) -> Vec<S> {
         // What was saved before stays valid, so there is no need to keep it
         // current: a run saves only when reading its new bytes again would cost
-        // more than writing the file, whose size is taken from the last one.
+        // more than writing the file, whose size is taken from the last one. Or
+        // when most of the file is about logs that have left the window: every
+        // start would load them, and their size would put off the next save.
         let new_bytes: u64 = self.reads.iter().map(|read| read.new_bytes).sum();
-        if new_bytes > 0 && new_bytes >= self.loaded_size {
+        let pays = new_bytes > 0 && new_bytes >= self.loaded_size;
+        let mostly_unused = self.previous.len() > self.reads.len();
+        if pays || mostly_unused {
             if let Some(file) = &self.file {
                 // A failure is not reported: the next start is only slower, and
                 // a warning on every start would help nobody.
@@ -1067,6 +1071,22 @@ mod tests {
         logs.append("a.jsonl", &filler(saved.len()), 4);
         assert_eq!(logs.check().len(), 2);
         assert_eq!(logs.saved().len(), 1, "the removed file is dropped");
+        assert_eq!(logs.saved_offset("a.jsonl"), logs.len("a.jsonl"));
+    }
+
+    #[test]
+    fn test_progress_left_mostly_unused_is_dropped() {
+        let logs = Logs::claude();
+        for (id, name) in ["a.jsonl", "b.jsonl", "c.jsonl"].iter().enumerate() {
+            logs.write(name, claude_line(id as u64, 11, None) + "\n", 1);
+        }
+        logs.check();
+
+        // The window moves on: two of the three logs are now older than it.
+        logs.write("b.jsonl", claude_line(1, 11, None) + "\n", -1);
+        logs.write("c.jsonl", claude_line(2, 11, None) + "\n", -1);
+        assert_eq!(logs.check().len(), 1);
+        assert_eq!(logs.saved().len(), 1);
         assert_eq!(logs.saved_offset("a.jsonl"), logs.len("a.jsonl"));
     }
 
