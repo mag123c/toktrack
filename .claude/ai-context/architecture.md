@@ -103,7 +103,7 @@ cache/
 └── pricing.json            # LiteLLM 1h TTL
 ```
 
-Progress (`parsers/progress.rs`): a header line with the key (release version + `CACHE_VERSION`, so both reread the logs once), then one line per file: `offset`, `modified`, a hash of the up to 4 KiB before `offset`, and the parser state. A file with the same length and mtime is not opened; a longer one whose hash still matches is read from `offset`; anything else, and any changed `.jsonl.zst`, is read whole. A last line without a line ending counts but is not stored. Only files of the current run are kept. It can be deleted at any time; a damaged or unwritable file only costs a full read.
+Progress (`parsers/progress.rs`): a header line with the key (release version + `CACHE_VERSION`, so both reread the logs once), then one line per file: `offset`, `modified`, a hash of the up to 4 KiB before `offset` (taken from the bytes parsed), and the parser state. A file with the same length and mtime is not opened; a longer one whose hash still matches is read from `offset`; anything else, and any changed `.jsonl.zst`, is read whole. A last line without a line ending counts but is not stored. Saved progress stays valid while logs grow, so it is rewritten only when a run read at least as many new bytes as the loaded file holds (0 if it was unusable); a file read whole counts its length. A save keeps only the files of that run, so files that have left since stay until then. Writing takes the daily cache lock without waiting (held: skip) and goes through `{cli}_progress.jsonl.tmp`. It can be deleted at any time; a damaged or unwritable file only costs a full read.
 
 ## Deps
 ```toml

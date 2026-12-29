@@ -65,26 +65,17 @@ pub(super) fn glob_patterns_under(dir: &Path, patterns: &[&str]) -> Vec<PathBuf>
 /// spend more time in `read` calls than in parsing.
 pub(super) const LOG_BUFFER_SIZE: usize = 256 * 1024;
 
-/// What [`read_line`] took from the input.
-pub(super) struct ReadLine {
-    /// Bytes consumed, the line ending included.
-    pub len: u64,
-    /// False only for a last line that has no line ending.
-    pub ended: bool,
+/// Read the next line into `line`, replacing its contents and keeping the line
+/// ending. Returns false at the end of the input. Unlike `BufRead::lines`, it
+/// reuses the buffer and does not require UTF-8, which the JSON parser checks.
+pub(super) fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    Ok(reader.read_until(b'\n', line)? != 0)
 }
 
-/// Read the next line into `line`, replacing its contents and leaving out the
-/// line ending. Returns None at the end of the input. Unlike `BufRead::lines`,
-/// it reuses the buffer and does not require UTF-8, which the JSON parser checks.
-pub(super) fn read_line(
-    reader: &mut impl BufRead,
-    line: &mut Vec<u8>,
-) -> io::Result<Option<ReadLine>> {
-    line.clear();
-    let len = reader.read_until(b'\n', line)? as u64;
-    if len == 0 {
-        return Ok(None);
-    }
+/// Remove the line ending. Returns false if there is none, as only the last
+/// line of an input can lack it.
+pub(super) fn strip_line_ending(line: &mut Vec<u8>) -> bool {
     let ended = line.last() == Some(&b'\n');
     if ended {
         line.pop();
@@ -92,7 +83,7 @@ pub(super) fn read_line(
             line.pop();
         }
     }
-    Ok(Some(ReadLine { len, ended }))
+    ended
 }
 
 /// The warm window's mtime filter. A file whose mtime cannot be read is
@@ -333,19 +324,17 @@ mod tests {
         let mut input: &[u8] = b"first line\r\n\n\xff\nlast";
         let mut line = Vec::new();
         let mut lines = Vec::new();
-        while let Some(read) = read_line(&mut input, &mut line).unwrap() {
-            lines.push((line.clone(), read.len, read.ended));
+        while read_line(&mut input, &mut line).unwrap() {
+            let ended = strip_line_ending(&mut line);
+            lines.push((line.clone(), ended));
         }
-        let expected: [(&[u8], u64, bool); 4] = [
-            (b"first line", 12, true),
-            (b"", 1, true),
-            (b"\xff", 2, true),
-            (b"last", 4, false),
+        let expected: [(&[u8], bool); 4] = [
+            (b"first line", true),
+            (b"", true),
+            (b"\xff", true),
+            (b"last", false),
         ];
-        assert_eq!(
-            lines,
-            expected.map(|(line, len, ended)| (line.to_vec(), len, ended))
-        );
+        assert_eq!(lines, expected.map(|(line, ended)| (line.to_vec(), ended)));
     }
 
     #[test]

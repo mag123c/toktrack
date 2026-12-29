@@ -143,6 +143,7 @@ impl DailySummaryCacheService {
         ProgressFile {
             path: self.cache_dir.join(format!("{}_progress.jsonl", cli)),
             key: format!("{}+{}", env!("CARGO_PKG_VERSION"), CACHE_VERSION),
+            lock: self.lock_path(cli),
         }
     }
 
@@ -469,6 +470,7 @@ mod tests {
         );
         assert!(progress.key.contains(env!("CARGO_PKG_VERSION")));
         assert!(progress.key.ends_with(&CACHE_VERSION.to_string()));
+        assert_eq!(progress.lock, service.lock_path("claude-code"));
     }
 
     #[test]

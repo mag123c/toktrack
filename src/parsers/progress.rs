@@ -4,23 +4,27 @@
 //! kept, so the next run reads only what was added.
 
 use crate::types::{Result, ToktrackError};
+use fs2::FileExt;
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs::{self, File};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{read_line, LOG_BUFFER_SIZE};
+use super::{read_line, strip_line_ending, LOG_BUFFER_SIZE};
 
 /// Where one source's reading progress lives, and the key it must have been
 /// saved under to be used.
+#[derive(Clone)]
 pub struct ProgressFile {
     pub path: PathBuf,
     pub key: String,
+    /// Held while writing `path`.
+    pub lock: PathBuf,
 }
 
 /// What a parser knows after the lines of one file it has read so far.
@@ -72,33 +76,57 @@ struct FileRead<S> {
     /// Whether the next run can resume from `progress`.
     keep: bool,
     /// The state including a last line that has no ending yet.
-    with_tail: Option<S>,
-    /// Whether `progress` differs from what was loaded.
-    changed: bool,
+    with_unfinished: Option<S>,
+    /// Bytes a later run would not have to read again if this one saved.
+    new_bytes: u64,
 }
 
 impl<S> FileRead<S> {
     fn state(&self) -> &S {
-        self.with_tail.as_ref().unwrap_or(&self.progress.state)
+        self.with_unfinished
+            .as_ref()
+            .unwrap_or(&self.progress.state)
     }
 
     fn into_state(self) -> S {
-        self.with_tail.unwrap_or(self.progress.state)
+        self.with_unfinished.unwrap_or(self.progress.state)
     }
 }
 
-const TAIL_LEN: u64 = 4096;
+const TAIL_LEN: usize = 4096;
 
-/// Hash the bytes just before `offset`, leaving `file` positioned at `offset`.
-/// A toolchain that hashes differently only costs a full read.
-fn tail_hash(file: &mut File, offset: u64) -> io::Result<u64> {
-    let len = offset.min(TAIL_LEN);
-    file.seek(SeekFrom::Start(offset - len))?;
-    let mut tail = vec![0; len as usize];
-    file.read_exact(&mut tail)?;
-    let mut hasher = DefaultHasher::new();
-    hasher.write(&tail);
-    Ok(hasher.finish())
+/// The last `TAIL_LEN` bytes of those the progress covers, taken from what was
+/// parsed: reading them back from the file could pick up a rewrite made in the
+/// meantime and vouch for a state that never saw it.
+struct Tail(VecDeque<u8>);
+
+impl Tail {
+    fn new() -> Self {
+        Self(VecDeque::with_capacity(TAIL_LEN))
+    }
+
+    /// The bytes just before `offset`, leaving `file` positioned at `offset`.
+    fn before(file: &mut File, offset: u64) -> io::Result<Self> {
+        let len = offset.min(TAIL_LEN as u64);
+        file.seek(SeekFrom::Start(offset - len))?;
+        let mut tail = vec![0; len as usize];
+        file.read_exact(&mut tail)?;
+        Ok(Self(tail.into()))
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let bytes = &bytes[bytes.len().saturating_sub(TAIL_LEN)..];
+        let excess = (self.0.len() + bytes.len()).saturating_sub(TAIL_LEN);
+        self.0.drain(..excess);
+        self.0.extend(bytes);
+    }
+
+    /// A toolchain that hashes differently only costs a full read.
+    fn hash(&mut self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        hasher.write(self.0.make_contiguous());
+        hasher.finish()
+    }
 }
 
 /// Read one file, continuing from `previous` when it still describes the file.
@@ -123,8 +151,8 @@ fn read_file<S: FileState>(
         return Ok(FileRead {
             progress,
             keep,
-            with_tail: None,
-            changed: false,
+            with_unfinished: None,
+            new_bytes: 0,
         });
     }
 
@@ -132,7 +160,8 @@ fn read_file<S: FileState>(
     if let Some(reader) = S::open_compressed(path) {
         let mut reader = reader?;
         let mut state = start;
-        while read_line(&mut reader, &mut line)?.is_some() {
+        while read_line(&mut reader, &mut line)? {
+            strip_line_ending(&mut line);
             state.apply_line(&mut line);
         }
         if keep {
@@ -147,61 +176,65 @@ fn read_file<S: FileState>(
                 state,
             },
             keep,
-            with_tail: None,
-            changed: true,
+            with_unfinished: None,
+            new_bytes: len,
         });
     }
 
     let mut file = File::open(path)?;
-    let resumed = previous.filter(|p| {
-        len >= p.offset && tail_hash(&mut file, p.offset).is_ok_and(|hash| hash == p.tail_hash)
+    let resumed = previous.filter(|p| len >= p.offset).and_then(|p| {
+        let mut tail = Tail::before(&mut file, p.offset).ok()?;
+        (tail.hash() == p.tail_hash).then_some((p, tail))
     });
-    let (mut state, from, saved) = match resumed {
-        Some(p) => (p.state, p.offset, Some((p.modified, p.tail_hash))),
-        None => (start, 0, None),
+    let restarted = resumed.is_none();
+    let (mut state, from, mut tail) = match resumed {
+        Some((p, tail)) => (p.state, p.offset, tail),
+        None => (start, 0, Tail::new()),
     };
     file.seek(SeekFrom::Start(from))?;
 
     let mut reader = BufReader::with_capacity(LOG_BUFFER_SIZE, file);
     let mut offset = from;
     let mut unfinished = false;
-    while let Some(read) = read_line(&mut reader, &mut line)? {
-        // It may still be being written, so it must not become part of what is
-        // kept.
-        if !read.ended && keep {
-            unfinished = true;
-            break;
+    while read_line(&mut reader, &mut line)? {
+        // A last line without an ending may still be being written, so it must
+        // not become part of what is kept.
+        if keep {
+            if !line.ends_with(b"\n") {
+                unfinished = true;
+                break;
+            }
+            tail.push(&line);
         }
+        offset += line.len() as u64;
+        strip_line_ending(&mut line);
         state.apply_line(&mut line);
-        offset += read.len;
     }
 
-    let advanced = offset != from;
-    if keep && advanced {
+    if keep && offset != from {
         state.compact();
     }
-    let with_tail = unfinished.then(|| {
+    let with_unfinished = unfinished.then(|| {
         let mut state = state.clone();
         state.apply_line(&mut line);
         state
     });
 
-    let hash = match saved {
-        Some((_, hash)) if !advanced => Some(hash),
-        _ if keep => tail_hash(reader.get_mut(), offset).ok(),
-        _ => None,
-    };
     Ok(FileRead {
         progress: FileProgress {
             path: name,
             offset,
             modified,
-            tail_hash: hash.unwrap_or_default(),
+            tail_hash: tail.hash(),
             state,
         },
-        keep: hash.is_some(),
-        with_tail,
-        changed: advanced || saved.is_none_or(|(kept, _)| kept != modified),
+        keep,
+        with_unfinished,
+        new_bytes: match (keep, restarted) {
+            (false, _) => 0,
+            (true, true) => len,
+            (true, false) => offset - from,
+        },
     })
 }
 
@@ -217,8 +250,9 @@ pub(super) struct ProgressStore<S> {
     /// None keeps nothing between runs.
     file: Option<ProgressFile>,
     previous: HashMap<String, FileProgress<S>>,
+    /// Size of the progress file `previous` came from, 0 if none could be used.
+    loaded_size: u64,
     reads: Vec<FileRead<S>>,
-    changed: bool,
 }
 
 impl<S: FileState> ProgressStore<S> {
@@ -226,20 +260,19 @@ impl<S: FileState> ProgressStore<S> {
         Self {
             file: None,
             previous: HashMap::new(),
+            loaded_size: 0,
             reads: Vec::new(),
-            changed: false,
         }
     }
 
     /// Progress that cannot be used is not an error: the files are read whole.
     pub fn load(file: &ProgressFile) -> Self {
+        let (previous, loaded_size) = load(file);
         Self {
-            file: Some(ProgressFile {
-                path: file.path.clone(),
-                key: file.key.clone(),
-            }),
-            previous: load(file),
-            ..Self::in_memory()
+            file: Some(file.clone()),
+            previous,
+            loaded_size,
+            reads: Vec::new(),
         }
     }
 
@@ -254,38 +287,33 @@ impl<S: FileState> ProgressStore<S> {
                 (path, previous)
             })
             .collect();
-        let outcomes: Vec<_> = jobs
+        let reads: Vec<_> = jobs
             .into_par_iter()
-            .map(|(path, previous)| {
-                let had_progress = previous.is_some();
-                read_file(path, previous, persist).map_err(|e| {
-                    eprintln!(
-                        "[toktrack] Warning: Failed to parse {:?}: {}",
-                        path,
-                        ToktrackError::Io(e)
-                    );
-                    had_progress
-                })
+            .filter_map(|(path, previous)| {
+                read_file(path, previous, persist)
+                    .map_err(|e| {
+                        eprintln!(
+                            "[toktrack] Warning: Failed to parse {:?}: {}",
+                            path,
+                            ToktrackError::Io(e)
+                        );
+                    })
+                    .ok()
             })
             .collect();
 
         let first = self.reads.len();
-        for outcome in outcomes {
-            match outcome {
-                Ok(read) => {
-                    self.changed |= read.changed;
-                    self.reads.push(read);
-                }
-                Err(had_progress) => self.changed |= had_progress,
-            }
-        }
+        self.reads.extend(reads);
         self.reads[first..].iter().map(FileRead::state)
     }
 
-    /// Save what changed and hand over the states of all files read, in order.
+    /// Save if it pays and hand over the states of all files read, in order.
     pub fn finish(self) -> Vec<S> {
-        // Whatever was not asked for has left the set.
-        if self.changed || !self.previous.is_empty() {
+        // What was saved before stays valid, so there is no need to keep it
+        // current: a run saves only when reading its new bytes again would cost
+        // more than writing the file, whose size is taken from the last one.
+        let new_bytes: u64 = self.reads.iter().map(|read| read.new_bytes).sum();
+        if new_bytes > 0 && new_bytes >= self.loaded_size {
             if let Some(file) = &self.file {
                 // A failure is not reported: the next start is only slower, and
                 // a warning on every start would help nobody.
@@ -297,23 +325,27 @@ impl<S: FileState> ProgressStore<S> {
 }
 
 /// One JSON document per line, so that lines parse in parallel and a damaged
-/// one costs only its file.
-fn load<S: FileState>(file: &ProgressFile) -> HashMap<String, FileProgress<S>> {
+/// one costs only its file. Returns the progress and the size of the file it
+/// came from, both empty when the file cannot be used.
+fn load<S: FileState>(file: &ProgressFile) -> (HashMap<String, FileProgress<S>>, u64) {
+    let unusable = || (HashMap::new(), 0);
     let Ok(mut bytes) = fs::read(&file.path) else {
-        return HashMap::new();
+        return unusable();
     };
+    let size = bytes.len() as u64;
     let Some(end) = bytes.iter().position(|b| *b == b'\n') else {
-        return HashMap::new();
+        return unusable();
     };
     let (header, lines) = bytes.split_at_mut(end);
     if !simd_json::from_slice::<Header>(header).is_ok_and(|h| h.key == file.key) {
-        return HashMap::new();
+        return unusable();
     }
-    lines
+    let progress = lines
         .par_split_mut(|b| *b == b'\n')
         .filter_map(|line| simd_json::from_slice::<FileProgress<S>>(line).ok())
         .map(|progress| (progress.path.clone(), progress))
-        .collect()
+        .collect();
+    (progress, size)
 }
 
 /// Replace the progress file as a whole. No fsync: a damaged file only costs a
@@ -328,8 +360,16 @@ fn save<S: FileState>(file: &ProgressFile, reads: &[FileRead<S>]) -> io::Result<
         .filter_map(|read| serde_json::to_vec(&read.progress).ok())
         .collect();
 
-    let mut temp = file.path.clone().into_os_string();
-    temp.push(format!(".{}.tmp", std::process::id()));
+    // Whoever holds the lock is writing. Progress is optional, so do not wait.
+    // The lock also lets the temporary file have one name, so that one left by
+    // a process that died is overwritten by the next save.
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&file.lock)?;
+    lock.try_lock_exclusive()?;
+    let temp = file.path.with_extension("jsonl.tmp");
     let written = File::create(&temp)
         .and_then(|out| {
             let mut out = BufWriter::new(out);
@@ -384,6 +424,7 @@ mod tests {
             let progress = ProgressFile {
                 path: dir.path().join("progress.jsonl"),
                 key: "v1".into(),
+                lock: dir.path().join("progress.lock"),
             };
             Self {
                 parser: parser(root.clone()),
@@ -445,6 +486,29 @@ mod tests {
             got
         }
 
+        fn saved_bytes(&self) -> Vec<u8> {
+            std::fs::read(&self.progress.path).unwrap()
+        }
+
+        /// How far the progress file says `name` was read.
+        fn saved_offset(&self, name: &str) -> u64 {
+            self.saved()
+                .iter()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|line| line["path"].as_str().unwrap().ends_with(name))
+                .unwrap()["offset"]
+                .as_u64()
+                .unwrap()
+        }
+
+        fn len(&self, name: &str) -> u64 {
+            std::fs::metadata(self.root.join(name)).unwrap().len()
+        }
+
+        fn temporary(&self) -> PathBuf {
+            self.dir.path().join("progress.jsonl.tmp")
+        }
+
         /// Lines of the progress file, without the header.
         fn saved(&self) -> Vec<String> {
             std::fs::read_to_string(&self.progress.path)
@@ -474,6 +538,11 @@ mod tests {
 
     fn cwd_line(cwd: &str) -> String {
         json!({"type": "user", "cwd": cwd}).to_string()
+    }
+
+    /// A line that adds `len` bytes to a log and nothing to its progress.
+    fn filler(len: usize) -> String {
+        json!({"type": "user", "content": "x".repeat(len)}).to_string() + "\n"
     }
 
     // ---- Codex lines ----
@@ -552,7 +621,6 @@ mod tests {
 
         logs.remove("a.jsonl");
         logs.check();
-        assert_eq!(logs.saved().len(), 1, "a removed file is dropped");
 
         logs.write("b.jsonl", body(2, 0..2), 4);
         logs.check();
@@ -649,7 +717,7 @@ mod tests {
                     .collect()
             };
             let file = &mut files[i];
-            let op = rng.below(9);
+            let op = rng.below(10);
             match op {
                 // Append whole lines.
                 0 | 1 => {
@@ -685,6 +753,13 @@ mod tests {
                     let len = rng.below(file.content.len() as u64) as usize;
                     file.content.truncate(len);
                     file.pending.clear();
+                }
+                // Append enough to be saved, in bytes of its own.
+                9 => {
+                    file.content += &std::mem::take(&mut file.pending);
+                    let content = format!("{seed}-{step};").repeat(1000);
+                    file.content +=
+                        &(json!({"type": "user", "content": content}).to_string() + "\n");
                 }
                 _ => {}
             }
@@ -800,6 +875,19 @@ mod tests {
         assert_eq!(got[0].output_tokens, 80);
     }
 
+    #[test]
+    fn test_codex_reemission_split_from_the_original() {
+        let logs = Logs::codex();
+        let start = [meta("s", None), count(100, Some(100))];
+        logs.write("rollout-s.jsonl", start.join("\n") + "\n", 1);
+        assert_eq!(logs.check().len(), 1);
+
+        // The record belongs to the next request, not to the repeat after it.
+        let next = [record(800), count(100, Some(100)), count(200, Some(100))];
+        logs.append("rollout-s.jsonl", &(next.join("\n") + "\n"), 2);
+        assert_eq!(logs.check()[1].output_tokens, 80);
+    }
+
     fn check_older_parent(name: &str, pack: fn(&[u8]) -> Vec<u8>) {
         let logs = Logs::codex();
         let parent = [meta("P", None), count(100, Some(100))].join("\n") + "\n";
@@ -853,7 +941,9 @@ mod tests {
         let other = Some("/w/other".to_string());
         assert_eq!(projects(logs.check()), [other.clone(), other.clone()]);
 
-        // A deleted parent keeps what was learned from it.
+        // A deleted parent keeps what was learned from it, once that is saved.
+        logs.append(agent, &filler(8000), 4);
+        logs.check();
         logs.remove("p/s.jsonl");
         assert_eq!(projects(logs.read()), [other.clone(), other]);
     }
@@ -911,6 +1001,7 @@ mod tests {
         let mut logs = replaced_behind_progress();
         logs.progress.key = "v2".into();
         logs.check();
+        assert!(logs.saved_bytes().starts_with(b"{\"key\":\"v2\"}\n"));
     }
 
     #[test]
@@ -920,6 +1011,7 @@ mod tests {
         let (_, lines) = saved.split_once('\n').unwrap();
         std::fs::write(&logs.progress.path, format!("{{\"key\n{lines}")).unwrap();
         logs.check();
+        assert!(logs.saved_bytes().starts_with(b"{\"key\":\"v1\"}\n"));
     }
 
     #[test]
@@ -952,40 +1044,168 @@ mod tests {
     }
 
     #[test]
-    fn test_progress_is_saved_only_when_it_changes() {
+    fn test_progress_is_saved_only_when_enough_was_read() {
         let logs = Logs::claude();
-        logs.write("a.jsonl", claude_line(1, 11, None) + "\n", 1);
+        let a = claude_line(1, 11, None) + "\n";
+        logs.write("a.jsonl", &a, 1);
         logs.write("b.jsonl", claude_line(2, 11, None), 1);
         logs.check();
-        let stamp = || {
-            std::fs::metadata(&logs.progress.path)
-                .unwrap()
-                .modified()
-                .unwrap()
-        };
-        let backdate = || {
-            std::fs::File::options()
-                .write(true)
-                .open(&logs.progress.path)
-                .unwrap()
-                .set_modified(at(-5))
-                .unwrap()
-        };
+        let saved = logs.saved_bytes();
 
-        backdate();
         logs.check();
-        assert_eq!(stamp(), at(-5), "nothing changed");
-
+        assert_eq!(logs.saved_bytes(), saved, "nothing read");
+        logs.write("a.jsonl", &a, 2);
+        logs.check();
+        assert_eq!(logs.saved_bytes(), saved, "only the mtime changed");
         logs.remove("b.jsonl");
         logs.check();
-        assert_ne!(stamp(), at(-5));
-        assert_eq!(logs.saved().len(), 1);
+        assert_eq!(logs.saved_bytes(), saved, "only a file left");
+        logs.append("a.jsonl", &(claude_line(3, 11, None) + "\n"), 3);
+        logs.check();
+        assert_eq!(logs.saved_bytes(), saved, "less than the progress file");
 
-        let names: Vec<_> = std::fs::read_dir(logs.dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names.len(), 2, "no temporary file is left: {names:?}");
+        logs.append("a.jsonl", &filler(saved.len()), 4);
+        assert_eq!(logs.check().len(), 2);
+        assert_eq!(logs.saved().len(), 1, "the removed file is dropped");
+        assert_eq!(logs.saved_offset("a.jsonl"), logs.len("a.jsonl"));
+    }
+
+    #[test]
+    fn test_a_file_read_again_from_the_start_counts_whole_toward_saving() {
+        let logs = Logs::claude();
+        logs.write(
+            "a.jsonl",
+            claude_line(1, 11, None) + "\n" + &filler(8000),
+            1,
+        );
+        logs.check();
+        logs.write(
+            "a.jsonl",
+            claude_line(2, 11, None) + "\n" + &filler(8000),
+            2,
+        );
+        logs.check();
+        assert!(logs.saved()[0].contains("msg-2"));
+    }
+
+    /// Appends one line at a time, each too little to be saved.
+    fn check_skipped_saves(logs: Logs, start: &[String], appends: &[String]) {
+        logs.write("s.jsonl", start.join("\n") + "\n", 1);
+        logs.check();
+        let saved = logs.saved_bytes();
+        for (i, line) in appends.iter().enumerate() {
+            logs.append("s.jsonl", &(line.clone() + "\n"), 2 + i as i64);
+            logs.check();
+            assert_eq!(logs.saved_bytes(), saved, "append {i}");
+        }
+    }
+
+    #[test]
+    fn test_claude_resumes_repeatedly_from_progress_that_was_not_saved_again() {
+        let start: Vec<String> = (0..12).map(|n| claude_line(n, 5, None)).collect();
+        check_skipped_saves(
+            Logs::claude(),
+            &start,
+            &[
+                cwd_line("/w/demo"),
+                claude_line(20, 5, None),
+                claude_line(3, 90, None),
+                claude_line(20, 70, None),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_codex_resumes_repeatedly_from_progress_that_was_not_saved_again() {
+        let mut start = vec![meta("s", None), context("gpt-5.5"), started()];
+        start.extend((1..12).map(|n| count(n * 100, Some(100))));
+        check_skipped_saves(
+            Logs::codex(),
+            &start,
+            &[
+                tier("priority"),
+                count(1200, Some(100)),
+                started(),
+                context("gpt-6-sol"),
+                record(800),
+                count(1300, Some(100)),
+                count(1300, Some(100)),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_resuming_twice_reads_from_the_newly_saved_offset() {
+        let logs = Logs::claude();
+        logs.write(
+            "s.jsonl",
+            claude_line(1, 11, None) + "\n" + &filler(6000),
+            1,
+        );
+        logs.check();
+        // Ending in other bytes than the first save did, so its hash differs.
+        logs.append(
+            "s.jsonl",
+            &(filler(20_000) + &claude_line(2, 11, None) + "\n"),
+            2,
+        );
+        logs.check();
+        assert_eq!(logs.saved_offset("s.jsonl"), logs.len("s.jsonl"));
+
+        // A change far before the saved offset goes unnoticed.
+        let body = std::fs::read_to_string(logs.root.join("s.jsonl")).unwrap();
+        let body = body.replacen(r#""output_tokens":11"#, r#""output_tokens":22"#, 1);
+        logs.write("s.jsonl", body + &claude_line(3, 11, None) + "\n", 3);
+        let got = logs.read();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].output_tokens, 11);
+    }
+
+    #[test]
+    fn test_a_rewrite_of_the_same_length_is_noticed_by_its_mtime() {
+        let logs = Logs::claude();
+        logs.write("s.jsonl", claude_line(1, 11, None) + "\n", 1);
+        logs.check();
+        logs.write("s.jsonl", claude_line(1, 22, None) + "\n", 2);
+        assert_eq!(logs.check()[0].output_tokens, 22);
+    }
+
+    #[test]
+    fn test_unchanged_compressed_rollout_is_not_opened() {
+        let logs = Logs::codex();
+        let name = "rollout-s.jsonl.zst";
+        let rollout = [meta("s", None), count(100, Some(100))].join("\n");
+        logs.write(name, zst(rollout.as_bytes()), 1);
+        let first = logs.check();
+        assert_eq!(first.len(), 1);
+
+        logs.write(name, vec![0; logs.len(name) as usize], 1);
+        assert_eq!(logs.read(), first);
+    }
+
+    #[test]
+    fn test_temporary_file_left_by_a_dead_process_is_overwritten() {
+        let logs = Logs::claude();
+        std::fs::write(logs.temporary(), "half a progress file").unwrap();
+        logs.write("s.jsonl", claude_line(1, 11, None) + "\n", 1);
+        logs.check();
+        assert!(!logs.temporary().exists());
+        assert_eq!(logs.saved().len(), 1);
+    }
+
+    #[test]
+    fn test_progress_is_not_saved_while_the_lock_is_held() {
+        let logs = Logs::claude();
+        let lock = std::fs::File::create(&logs.progress.lock).unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        logs.write("s.jsonl", claude_line(1, 11, None) + "\n", 1);
+        assert_eq!(logs.check().len(), 1);
+        assert!(!logs.progress.path.exists());
+        assert!(!logs.temporary().exists());
+
+        drop(lock);
+        logs.check();
+        assert_eq!(logs.saved().len(), 1);
     }
 
     #[test]
@@ -994,7 +1214,7 @@ mod tests {
         std::fs::create_dir(&logs.progress.path).unwrap();
         logs.write("s.jsonl", claude_line(1, 11, None) + "\n", 1);
         assert_eq!(logs.check().len(), 1);
-        assert_eq!(std::fs::read_dir(logs.dir.path()).unwrap().count(), 2);
+        assert!(!logs.temporary().exists());
     }
 
     #[test]
@@ -1003,16 +1223,17 @@ mod tests {
         logs.write("a.jsonl", claude_line(1, 11, None) + "\n", 1);
         logs.write("b.jsonl", claude_line(2, 11, None) + "\n", 1);
         logs.check();
-
-        logs.remove("a.jsonl");
-        std::fs::create_dir(logs.root.join("a.jsonl")).unwrap();
-        assert_eq!(
+        let read_all = || {
             logs.parser
                 .parse_recent_files_with_progress(UNIX_EPOCH, &logs.progress)
                 .unwrap()
-                .len(),
-            1
-        );
+        };
+
+        logs.remove("a.jsonl");
+        std::fs::create_dir(logs.root.join("a.jsonl")).unwrap();
+        assert_eq!(read_all().len(), 1);
+        logs.append("b.jsonl", &filler(8000), 2);
+        assert_eq!(read_all().len(), 1);
         assert_eq!(logs.saved().len(), 1, "it loses its progress");
     }
 }
