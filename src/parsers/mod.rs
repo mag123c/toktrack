@@ -11,6 +11,7 @@ mod grok;
 mod omp;
 mod opencode;
 mod pi_agent;
+mod progress;
 mod qwen;
 
 pub use antigravity::AntigravityParser;
@@ -23,6 +24,7 @@ pub use grok::GrokParser;
 pub use omp::OmpParser;
 pub use opencode::OpenCodeParser;
 pub use pi_agent::PiAgentParser;
+pub use progress::ProgressFile;
 pub use qwen::QwenParser;
 
 use crate::types::{Result, UsageEntry};
@@ -63,21 +65,34 @@ pub(super) fn glob_patterns_under(dir: &Path, patterns: &[&str]) -> Vec<PathBuf>
 /// spend more time in `read` calls than in parsing.
 pub(super) const LOG_BUFFER_SIZE: usize = 256 * 1024;
 
-/// Read the next line into `line`, replacing its contents and leaving out the
-/// line ending. Returns false at the end of the input. Unlike `BufRead::lines`,
-/// it reuses the buffer and does not require UTF-8, which the JSON parser checks.
+/// Read the next line into `line`, replacing its contents and keeping the line
+/// ending. Returns false at the end of the input. Unlike `BufRead::lines`, it
+/// reuses the buffer and does not require UTF-8, which the JSON parser checks.
 pub(super) fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
     line.clear();
-    if reader.read_until(b'\n', line)? == 0 {
-        return Ok(false);
-    }
-    if line.last() == Some(&b'\n') {
+    Ok(reader.read_until(b'\n', line)? != 0)
+}
+
+/// Remove the line ending. Returns false if there is none, as only the last
+/// line of an input can lack it.
+pub(super) fn strip_line_ending(line: &mut Vec<u8>) -> bool {
+    let ended = line.last() == Some(&b'\n');
+    if ended {
         line.pop();
         if line.last() == Some(&b'\r') {
             line.pop();
         }
     }
-    Ok(true)
+    ended
+}
+
+/// The warm window's mtime filter. A file whose mtime cannot be read is
+/// included, the safe direction.
+pub(super) fn modified_since(path: &Path, since: SystemTime) -> bool {
+    path.metadata()
+        .and_then(|m| m.modified())
+        .map(|mtime| mtime >= since)
+        .unwrap_or(true)
 }
 
 /// Deduplicate by `UsageEntry::dedup_hash`; the first copy wins.
@@ -142,14 +157,20 @@ pub trait CLIParser: Send + Sync {
         let all_files = self.collect_files();
         let recent: Vec<PathBuf> = all_files
             .into_iter()
-            .filter(|f| {
-                f.metadata()
-                    .and_then(|m| m.modified())
-                    .map(|mtime| mtime >= since)
-                    .unwrap_or(true) // include on mtime failure (safe direction)
-            })
+            .filter(|f| modified_since(f, since))
             .collect();
         Self::parse_and_dedup(self, &recent)
+    }
+
+    /// [`Self::parse_recent_files`] for a source whose logs are append-only:
+    /// `progress` records how far each file was read, so a later run reads only
+    /// what was added. The result is the same. Other sources ignore `progress`.
+    fn parse_recent_files_with_progress(
+        &self,
+        since: SystemTime,
+        _progress: &ProgressFile,
+    ) -> Result<Vec<UsageEntry>> {
+        self.parse_recent_files(since)
     }
 
     /// Collect all files matching the glob pattern
@@ -304,9 +325,16 @@ mod tests {
         let mut line = Vec::new();
         let mut lines = Vec::new();
         while read_line(&mut input, &mut line).unwrap() {
-            lines.push(line.clone());
+            let ended = strip_line_ending(&mut line);
+            lines.push((line.clone(), ended));
         }
-        assert_eq!(lines, [&b"first line"[..], b"", b"\xff", b"last"]);
+        let expected: [(&[u8], bool); 4] = [
+            (b"first line", true),
+            (b"", true),
+            (b"\xff", true),
+            (b"last", false),
+        ];
+        assert_eq!(lines, expected.map(|(line, ended)| (line.to_vec(), ended)));
     }
 
     #[test]

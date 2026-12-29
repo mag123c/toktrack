@@ -3,6 +3,7 @@
 //! Caches daily summaries to preserve historical data even after
 //! original JSONL files are deleted.
 
+use crate::parsers::ProgressFile;
 use crate::services::{normalize_model_name, Aggregator};
 use crate::types::{CacheWarning, DailySummary, ModelUsage, Result, ToktrackError, UsageEntry};
 use chrono::{Local, NaiveDate};
@@ -132,6 +133,18 @@ impl DailySummaryCacheService {
 
     pub fn cache_path(&self, cli: &str) -> PathBuf {
         self.cache_dir.join(format!("{}_daily.json", cli))
+    }
+
+    /// Where `cli`'s log reading progress lives. The progress holds parsed
+    /// entries, so what another parser stored must not stand in for what this
+    /// one would read: the key changes with every release and every
+    /// `CACHE_VERSION` bump, and each rereads the logs once.
+    pub fn progress_file(&self, cli: &str) -> ProgressFile {
+        ProgressFile {
+            path: self.cache_dir.join(format!("{}_progress.jsonl", cli)),
+            key: format!("{}+{}", env!("CARGO_PKG_VERSION"), CACHE_VERSION),
+            lock: self.lock_path(cli),
+        }
     }
 
     fn lock_path(&self, cli: &str) -> PathBuf {
@@ -443,6 +456,21 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let service = DailySummaryCacheService::with_cache_dir(temp_dir.path().to_path_buf());
         (service, temp_dir)
+    }
+
+    #[test]
+    fn test_progress_file_is_beside_the_cache_and_keyed_by_both_versions() {
+        let service = DailySummaryCacheService::with_cache_dir(PathBuf::from("cache"));
+
+        let progress = service.progress_file("claude-code");
+
+        assert_eq!(
+            progress.path,
+            PathBuf::from("cache").join("claude-code_progress.jsonl")
+        );
+        assert!(progress.key.contains(env!("CARGO_PKG_VERSION")));
+        assert!(progress.key.ends_with(&CACHE_VERSION.to_string()));
+        assert_eq!(progress.lock, service.lock_path("claude-code"));
     }
 
     #[test]
