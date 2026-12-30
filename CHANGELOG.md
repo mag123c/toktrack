@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.24.1](https://github.com/mag123c/toktrack/compare/v2.24.0...v2.24.1) (2026-12-29)
+
+
+### Performance
+
+* **cache:** read only what was added to session logs ([#338](https://github.com/mag123c/toktrack/issues/338)) ([b6269d4](https://github.com/mag123c/toktrack/commit/b6269d470262803db1a5ffe41bb87e80a9646969))
+* **parser:** skip log lines without usage ([#336](https://github.com/mag123c/toktrack/issues/336)) ([fbbb2a7](https://github.com/mag123c/toktrack/commit/fbbb2a7420dd8f24aac5a93afa70c6ac97204d97))
+
 ## [2.24.0](https://github.com/mag123c/toktrack/compare/v2.23.1...v2.24.0) (2026-12-29)
 
 
