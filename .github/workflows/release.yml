@@ -171,7 +171,9 @@ jobs:
             --jq '.workflow_run_id')
           echo "https://github.com/$REPO/actions/runs/$run_id"
           while :; do
-            result=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '.status + " " + (.conclusion // "")')
+            # A run can answer 404 right after its dispatch, so a failed lookup
+            # is retried until the job times out.
+            result=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '.status + " " + (.conclusion // "")') || result=""
             [[ "$result" == completed* ]] && break
             sleep 10
           done
